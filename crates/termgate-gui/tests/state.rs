@@ -1,0 +1,143 @@
+use termgate_core::model::Host;
+use termgate_core::store::Store;
+use termgate_gui::i18n::{Language, UNGROUPED};
+use termgate_gui::state::AppState;
+
+#[test]
+fn opening_an_existing_host_reuses_its_tab() {
+    let mut state = AppState::demo();
+    let before = state.tabs.len();
+    state.open_host(1).unwrap();
+    assert_eq!(state.tabs.len(), before);
+    assert_eq!(
+        state.active_host().map(|host| host.alias.as_str()),
+        Some("web-01")
+    );
+}
+
+#[test]
+fn opening_a_new_host_adds_and_activates_a_tab() {
+    let mut state = AppState::demo();
+    let before = state.tabs.len();
+    state.open_host(3).unwrap();
+    assert_eq!(state.tabs.len(), before + 1);
+    assert_eq!(
+        state.active_host().map(|host| host.alias.as_str()),
+        Some("cache-01")
+    );
+}
+
+#[test]
+fn renaming_a_group_updates_its_hosts() {
+    let mut state = AppState::demo();
+    state
+        .rename_group("Production", "Online", Language::English)
+        .unwrap();
+    assert!(state.groups.iter().any(|group| group == "Online"));
+    assert!(!state.groups.iter().any(|group| group == "Production"));
+    assert!(
+        state
+            .hosts
+            .iter()
+            .filter(|host| host.group == "Online")
+            .count()
+            >= 2
+    );
+}
+
+#[test]
+fn editing_a_group_can_change_its_order() {
+    let mut state = AppState::demo();
+    let first = state.groups[0].clone();
+    let last_position = state.groups.len();
+    state
+        .edit_group(&first, &first, last_position, Language::English)
+        .unwrap();
+    assert_eq!(state.groups.last(), Some(&first));
+}
+
+#[test]
+fn deleting_a_group_moves_hosts_to_ungrouped() {
+    let mut state = AppState::demo();
+    state.delete_group("Production");
+    assert!(!state.groups.iter().any(|group| group == "Production"));
+    assert!(state.groups.iter().any(|group| group == UNGROUPED));
+    assert!(
+        state
+            .hosts
+            .iter()
+            .filter(|host| host.alias == "web-01")
+            .all(|host| host.group == UNGROUPED)
+    );
+}
+
+#[test]
+fn removing_a_host_removes_its_tabs_and_tunnels() {
+    let mut state = AppState::demo();
+    let (tabs, tunnels) = state.remove_host(1);
+    assert!(tabs.contains(&1));
+    assert!(tunnels.contains(&3));
+    assert!(state.hosts.iter().all(|host| host.id != 1));
+    assert!(state.tabs.iter().all(|tab| tab.host_id != 1));
+    assert!(state.tunnels.iter().all(|tunnel| tunnel.host_id != 1));
+}
+
+#[test]
+fn closing_the_active_tab_selects_a_neighbor() {
+    let mut state = AppState::demo();
+    let active = state.active_tab.expect("demo has an active tab");
+    state.close_tab(active);
+    assert!(state.active_tab.is_some());
+    assert_ne!(state.active_tab, Some(active));
+}
+
+#[test]
+fn missing_database_is_restored_from_backup() {
+    let dir = std::env::temp_dir().join(format!("termgate-restore-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("termgate.db");
+    {
+        let mut store = Store::open(&db).unwrap();
+        let host = Host {
+            id: 7,
+            alias: "restored".into(),
+            host: "10.0.0.7".into(),
+            username: "deploy".into(),
+            ..Host::default()
+        };
+        store
+            .replace_all(&[host], &[], &["未分组".to_string()])
+            .unwrap();
+        store.backup_to(dir.join("termgate.db.bak")).unwrap();
+    }
+    std::fs::remove_file(&db).unwrap();
+
+    // SAFETY: only this test in the binary reads TERMGATE_DATA_DIR.
+    unsafe { std::env::set_var("TERMGATE_DATA_DIR", &dir) };
+    let mut state = AppState::load();
+    assert!(state.recovered_from_backup);
+    assert_eq!(state.hosts.len(), 1);
+    assert_eq!(state.hosts[0].alias, "restored");
+    assert!(db.exists());
+
+    state.settings.download_dir = "D:\\TermGateDownloads".into();
+    state.settings.font_size = 15.0;
+    state.settings.terminal_font_size = 19.0;
+    state.settings.osc52 = true;
+    state.settings.scrollback = 42_000;
+    state.settings.connect_timeout = 42;
+    state.settings.keepalive = 7;
+    state.save().unwrap();
+
+    let reloaded = AppState::load();
+    unsafe { std::env::remove_var("TERMGATE_DATA_DIR") };
+    assert_eq!(reloaded.settings.download_dir, "D:\\TermGateDownloads");
+    assert_eq!(reloaded.settings.font_size, 15.0);
+    assert_eq!(reloaded.settings.terminal_font_size, 19.0);
+    assert!(reloaded.settings.osc52);
+    assert_eq!(reloaded.settings.scrollback, 42_000);
+    assert_eq!(reloaded.settings.connect_timeout, 42);
+    assert_eq!(reloaded.settings.keepalive, 7);
+    let _ = std::fs::remove_dir_all(&dir);
+}

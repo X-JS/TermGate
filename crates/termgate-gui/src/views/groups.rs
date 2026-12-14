@@ -1,0 +1,315 @@
+use std::collections::HashMap;
+
+use eframe::egui::{self, RichText};
+
+use crate::i18n::{Language, group_label};
+use crate::theme::*;
+
+#[derive(Default)]
+pub struct GroupManager {
+    pub open: bool,
+    pub draft: String,
+    pub edit: Option<String>,
+    pub edit_name: String,
+    pub edit_order: usize,
+    pub delete: Option<String>,
+    pub error: Option<String>,
+}
+
+pub enum Action {
+    Add(String),
+    Edit {
+        from: String,
+        name: String,
+        order: usize,
+    },
+    Delete(String),
+}
+
+pub fn show(
+    ctx: &egui::Context,
+    manager: &mut GroupManager,
+    groups: &[String],
+    counts: &HashMap<String, usize>,
+    lang: Language,
+) -> Option<Action> {
+    let mut open = manager.open;
+    let mut close = false;
+    let mut action = None;
+
+    egui::Window::new(lang.text("分组管理", "Group management"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(scaled(440.0))
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(lang.text(
+                    "分组只影响主机列表的展示；删除分组会把主机移到“未分组”。",
+                    "Groups only affect the host list; deleting a group moves its hosts to Ungrouped.",
+                ))
+                .size(scaled(9.5))
+                .color(FAINT),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut manager.draft)
+                        .hint_text(lang.text("新分组名称", "New group name"))
+                        .desired_width(ui.available_width() - 92.0),
+                );
+                if ui
+                    .add_sized(
+                        [84.0, 28.0],
+                        egui::Button::new(
+                            RichText::new(lang.text("新建", "Create")).size(scaled(11.5)).color(TEXT),
+                        )
+                        .fill(ACCENT_SOFT),
+                    )
+                    .clicked()
+                {
+                    let name = manager.draft.trim().to_owned();
+                    if name.is_empty() {
+                        manager.error =
+                            Some(lang.text("分组名不能为空", "Group name cannot be empty").into());
+                    } else if groups.iter().any(|group| group == &name) {
+                        manager.error =
+                            Some(lang.text("分组名已存在", "Group name already exists").into());
+                    } else {
+                        manager.error = None;
+                        manager.draft.clear();
+                        action = Some(Action::Add(name));
+                    }
+                }
+            });
+
+            if let Some(error) = &manager.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(error).size(scaled(10.0)).color(RED));
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            for (index, group) in groups.iter().enumerate() {
+                let count = counts.get(group).copied().unwrap_or(0);
+                let display = group_label(lang, group);
+                ui.horizontal(|ui| {
+                    let deleting = manager.delete.as_deref() == Some(group.as_str());
+
+                    if deleting {
+                        ui.label(
+                            RichText::new(if lang.is_zh() {
+                                format!("删除分组「{display}」？")
+                            } else {
+                                format!("Delete group \"{display}\"?")
+                            })
+                            .size(scaled(10.5))
+                            .color(YELLOW),
+                        );
+                        if ui
+                            .button(
+                                RichText::new(lang.text("确认", "Confirm"))
+                                    .size(scaled(10.5))
+                                    .color(RED),
+                            )
+                            .clicked()
+                        {
+                            action = Some(Action::Delete(group.clone()));
+                        }
+                        if ui
+                            .button(RichText::new(lang.text("取消", "Cancel")).size(scaled(10.5)))
+                            .clicked()
+                        {
+                            manager.delete = None;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(format!("{}.  {display}", index + 1))
+                                .size(scaled(11.5))
+                                .color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new(if lang.is_zh() {
+                                format!("{count} 台主机")
+                            } else {
+                                format!("{count} hosts")
+                            })
+                            .size(scaled(9.5))
+                            .color(FAINT),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lang.text("删除", "Delete"))
+                                            .size(scaled(9.5))
+                                            .color(FAINT),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                manager.delete = Some(group.clone());
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lang.text("编辑", "Edit")).size(scaled(9.5)),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                manager.edit = Some(group.clone());
+                                manager.edit_name = group.clone();
+                                manager.edit_order = index + 1;
+                                manager.error = None;
+                            }
+                        });
+                    }
+                });
+                ui.add_space(2.0);
+            }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_sized(
+                            [82.0, 28.0],
+                            egui::Button::new(
+                                RichText::new(lang.text("关闭", "Close")).size(scaled(11.0)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+    if close {
+        open = false;
+    }
+    manager.open = open;
+
+    if let Some(from) = manager.edit.clone() {
+        let mut edit_open = true;
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new(lang.text("编辑分组", "Edit group"))
+            .open(&mut edit_open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(scaled(340.0))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.add_space(2.0);
+                egui::Grid::new("group-edit-grid")
+                    .num_columns(2)
+                    .spacing([10.0, 8.0])
+                    .min_col_width(80.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(lang.text("分组名", "Group name"))
+                                .size(scaled(11.0))
+                                .color(MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut manager.edit_name).desired_width(210.0),
+                        );
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new(lang.text("排序", "Order"))
+                                .size(scaled(11.0))
+                                .color(MUTED),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut manager.edit_order)
+                                    .range(1..=groups.len().max(1)),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    lang.text("数字越小越靠前", "Lower numbers appear first"),
+                                )
+                                .size(scaled(9.5))
+                                .color(FAINT),
+                            );
+                        });
+                        ui.end_row();
+                    });
+
+                if let Some(error) = &manager.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).size(scaled(10.0)).color(RED));
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized(
+                                [80.0, 28.0],
+                                egui::Button::new(
+                                    RichText::new(lang.text("保存", "Save"))
+                                        .size(scaled(11.5))
+                                        .color(TEXT),
+                                )
+                                .fill(ACCENT_SOFT),
+                            )
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                        if ui
+                            .add_sized(
+                                [80.0, 28.0],
+                                egui::Button::new(
+                                    RichText::new(lang.text("取消", "Cancel")).size(scaled(11.0)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+
+        if save {
+            let name = manager.edit_name.trim().to_owned();
+            if name.is_empty() {
+                manager.error = Some(
+                    lang.text("分组名不能为空", "Group name cannot be empty")
+                        .into(),
+                );
+            } else if name != from && groups.iter().any(|group| group == &name) {
+                manager.error = Some(
+                    lang.text("分组名已存在", "Group name already exists")
+                        .into(),
+                );
+            } else {
+                manager.error = None;
+                action = Some(Action::Edit {
+                    from,
+                    name,
+                    order: manager.edit_order,
+                });
+            }
+        } else if cancel || !edit_open {
+            manager.edit = None;
+            manager.error = None;
+        }
+    }
+
+    action
+}

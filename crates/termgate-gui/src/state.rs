@@ -1,0 +1,781 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use termgate_core::model::{Host, HostId, HostStatus, SessionTab, Tunnel, TunnelStatus};
+use termgate_core::secret::SecretVault;
+use termgate_core::sftp::RemoteEntry;
+use termgate_core::store::Store;
+
+use crate::i18n::{Language, UNGROUPED};
+use crate::mock::{self, LogEntry, LogLevel};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RightTab {
+    Sftp,
+    Tunnels,
+    Logs,
+    #[default]
+    Info,
+}
+
+impl RightTab {
+    pub const ALL: [Self; 4] = [Self::Info, Self::Logs, Self::Tunnels, Self::Sftp];
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Sftp => "SFTP",
+            Self::Tunnels => lang.text("隧道", "Tunnels"),
+            Self::Logs => lang.text("日志", "Logs"),
+            Self::Info => lang.text("信息", "Info"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UiSettings {
+    pub language: Language,
+    /// Global UI font size. theme::scaled derives all interface sizes from it.
+    pub font_size: f32,
+    /// SSH terminal cell font size, independent from the UI font size.
+    pub terminal_font_size: f32,
+    pub scrollback: usize,
+    pub connect_timeout: u32,
+    pub keepalive: u32,
+    pub auto_reconnect: bool,
+    pub download_dir: String,
+    pub osc52: bool,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            language: Language::default(),
+            font_size: 13.0,
+            terminal_font_size: 13.0,
+            scrollback: 10_000,
+            connect_timeout: 30,
+            keepalive: 15,
+            auto_reconnect: false,
+            download_dir: default_download_dir(),
+            osc52: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TunnelDraft {
+    pub name: String,
+    pub local_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
+impl Default for TunnelDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            local_port: 13306,
+            remote_host: "127.0.0.1".into(),
+            remote_port: 3306,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferStatus {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub struct SftpTransfer {
+    pub id: u64,
+    pub file: String,
+    pub transferred: u64,
+    pub total: u64,
+    pub status: TransferStatus,
+    pub error: Option<String>,
+}
+
+pub struct TerminalBuffer {
+    pub parser: vt100::Parser,
+    pub cols: u16,
+    pub rows: u16,
+    pub last_sent: (u16, u16),
+}
+
+impl TerminalBuffer {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            parser: vt100::Parser::new(
+                std::num::NonZeroU16::new(rows.max(1)).expect("rows"),
+                std::num::NonZeroU16::new(cols.max(1)).expect("cols"),
+                10_000,
+            ),
+            cols,
+            rows,
+            last_sent: (cols, rows),
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.parser.process(bytes);
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        if (cols, rows) != (self.cols, self.rows) {
+            self.cols = cols;
+            self.rows = rows;
+            self.parser.set_size(
+                std::num::NonZeroU16::new(rows.max(1)).expect("rows"),
+                std::num::NonZeroU16::new(cols.max(1)).expect("cols"),
+            );
+        }
+    }
+}
+
+pub struct AppState {
+    pub persist: bool,
+    pub hosts: Vec<Host>,
+    pub groups: Vec<String>,
+    pub tabs: Vec<SessionTab>,
+    pub active_tab: Option<u64>,
+    pub next_tab_id: u64,
+    pub search: String,
+    pub left_open: bool,
+    pub right_tab: RightTab,
+    pub right_open: bool,
+    pub settings: UiSettings,
+    pub tunnels: Vec<Tunnel>,
+    pub tunnel_draft: TunnelDraft,
+    pub tunnel_dialog: Option<HostId>,
+    pub tunnel_edit: Option<u64>,
+    pub terminals: HashMap<u64, TerminalBuffer>,
+    pub sftp_entries: Vec<RemoteEntry>,
+    pub sftp_path: String,
+    pub sftp_host: Option<HostId>,
+    pub sftp_selected: Option<String>,
+    pub sftp_loading: bool,
+    pub sftp_error: Option<String>,
+    pub sftp_request_seq: u64,
+    pub sftp_last_request: u64,
+    pub sftp_name: String,
+    pub sftp_confirm_delete: Option<(String, bool)>,
+    pub sftp_transfers: Vec<SftpTransfer>,
+    pub sftp_transfer_seq: u64,
+    pub logs: Vec<LogEntry>,
+    // Master key used to encrypt credentials in SQLite. None when the OS
+    // keychain is unavailable; credentials then stay memory-only.
+    pub vault: Option<SecretVault>,
+    pub vault_error: Option<String>,
+    pub recovered_from_backup: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedState {
+    hosts: Vec<Host>,
+    tunnels: Vec<Tunnel>,
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("TERMGATE_DATA_DIR") {
+        return PathBuf::from(path);
+    }
+    directories::ProjectDirs::from("", "", "TermGate")
+        .map(|dirs| dirs.data_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(".termgate"))
+}
+
+pub fn database_path() -> PathBuf {
+    data_dir().join("termgate.db")
+}
+
+fn default_download_dir() -> String {
+    directories::UserDirs::new()
+        .and_then(|dirs| dirs.download_dir().map(|path| path.display().to_string()))
+        .unwrap_or_else(|| ".".into())
+}
+
+fn settings_from_store(store: Option<&Store>) -> UiSettings {
+    let mut settings = UiSettings::default();
+    let Some(store) = store else {
+        return settings;
+    };
+    let get = |key: &str| store.load_setting(key).ok().flatten();
+
+    if let Some(language) = get("language").and_then(|value| Language::parse(&value)) {
+        settings.language = language;
+    }
+    if let Some(size) = get("font_size").and_then(|value| value.parse::<f32>().ok()) {
+        settings.font_size = size.clamp(10.0, 24.0);
+    }
+    // Older databases only know the shared UI size; keep that look until the
+    // terminal size is set explicitly.
+    settings.terminal_font_size = get("terminal_font_size")
+        .and_then(|value| value.parse::<f32>().ok())
+        .unwrap_or(settings.font_size)
+        .clamp(9.0, 28.0);
+    if let Some(value) = get("auto_reconnect") {
+        settings.auto_reconnect = value == "1" || value == "true";
+    }
+    if let Some(value) = get("download_dir").filter(|value| !value.trim().is_empty()) {
+        settings.download_dir = value;
+    }
+    if let Some(value) = get("osc52") {
+        settings.osc52 = value == "1" || value == "true";
+    }
+    if let Some(value) = get("scrollback").and_then(|value| value.parse::<usize>().ok()) {
+        settings.scrollback = value.clamp(1_000, 100_000);
+    }
+    if let Some(value) = get("connect_timeout").and_then(|value| value.parse::<u32>().ok()) {
+        settings.connect_timeout = value.clamp(1, 600);
+    }
+    if let Some(value) = get("keepalive").and_then(|value| value.parse::<u32>().ok()) {
+        settings.keepalive = value.clamp(1, 120);
+    }
+    settings
+}
+
+pub fn legacy_state_path() -> PathBuf {
+    data_dir().join("state.json")
+}
+
+impl AppState {
+    pub fn load() -> Self {
+        let db_path = database_path();
+        let mut recovered_from_backup = false;
+        if !db_path.exists() {
+            let backup = db_path.with_extension("db.bak");
+            if backup.exists() && std::fs::copy(&backup, &db_path).is_ok() {
+                recovered_from_backup = true;
+            }
+        }
+        let db_existed = db_path.exists();
+        let legacy = legacy_state_path();
+        if !db_existed && !legacy.exists() {
+            let mut state = Self::demo();
+            state.persist = true;
+            state.restore_secrets();
+            return state;
+        }
+        let mut store = Store::open(&db_path).ok();
+        let settings = settings_from_store(store.as_ref());
+        let language = settings.language;
+        let mut hosts = store
+            .as_ref()
+            .and_then(|store| store.load_hosts().ok())
+            .unwrap_or_default();
+        let mut tunnels = store
+            .as_ref()
+            .and_then(|store| store.load_tunnels().ok())
+            .unwrap_or_default();
+        let groups = store
+            .as_ref()
+            .and_then(|store| store.load_groups().ok())
+            .unwrap_or_default();
+
+        // One-time migration from the previous JSON state file.
+        if !db_existed
+            && hosts.is_empty()
+            && tunnels.is_empty()
+            && let Ok(text) = std::fs::read_to_string(&legacy)
+            && let Ok(saved) = serde_json::from_str::<PersistedState>(&text)
+        {
+            hosts = saved.hosts;
+            tunnels = saved.tunnels;
+            if let Some(store) = store.as_mut() {
+                let groups = derive_groups(&hosts);
+                let _ = store.replace_all(&hosts, &tunnels, &groups);
+            }
+            let _ = std::fs::rename(&legacy, legacy.with_extension("json.migrated"));
+        }
+
+        if !db_existed && hosts.is_empty() && tunnels.is_empty() {
+            drop(store);
+            let _ = std::fs::remove_file(&db_path);
+            let mut state = Self::demo_with_lang(language);
+            state.settings = settings;
+            state.persist = true;
+            state.restore_secrets();
+            return state;
+        }
+
+        let mut state = Self::demo_with_lang(language);
+        state.settings = settings;
+        if db_existed || !hosts.is_empty() || !tunnels.is_empty() {
+            state.hosts = hosts;
+            for host in &mut state.hosts {
+                host.status = HostStatus::Disconnected;
+            }
+            state.groups = if groups.is_empty() {
+                derive_groups(&state.hosts)
+            } else {
+                groups
+            };
+            state.tunnels = tunnels;
+            for tunnel in &mut state.tunnels {
+                tunnel.status = TunnelStatus::Stopped;
+            }
+            state.tabs.clear();
+            state.active_tab = None;
+            state.terminals.clear();
+            state.next_tab_id = 1;
+        }
+        state.persist = true;
+        state.recovered_from_backup = recovered_from_backup;
+        state.restore_secrets();
+        state
+    }
+
+    /// Load the keychain master key and decrypt any saved host credentials.
+    fn restore_secrets(&mut self) {
+        match SecretVault::from_keyring() {
+            Ok(vault) => self.vault = Some(vault),
+            Err(error) => {
+                self.vault_error = Some(error.to_string());
+                return;
+            }
+        }
+        if !database_path().exists() {
+            return;
+        }
+        let Ok(store) = Store::open(database_path()) else {
+            return;
+        };
+        let Ok(secrets) = store.load_secrets() else {
+            return;
+        };
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        for (host_id, kind, ciphertext) in secrets {
+            let Ok(value) = vault.decrypt(&secret_context(host_id, &kind), &ciphertext) else {
+                continue;
+            };
+            if let Some(host) = self.hosts.iter_mut().find(|host| host.id == host_id) {
+                match kind.as_str() {
+                    "password" => host.password = Some(value),
+                    "passphrase" => host.passphrase = Some(value),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Encrypt the host's current credentials with the keychain master key.
+    /// Empty or missing values remove the saved secret instead.
+    pub fn remember_secrets(&mut self, host_id: HostId) {
+        if !self.persist {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let Some(host) = self.hosts.iter().find(|host| host.id == host_id) else {
+            return;
+        };
+        let Ok(store) = Store::open(database_path()) else {
+            return;
+        };
+        let password = host.password.as_deref().filter(|value| !value.is_empty());
+        let passphrase = host.passphrase.as_deref().filter(|value| !value.is_empty());
+        write_secret(vault, &store, host.id, "password", password);
+        write_secret(vault, &store, host.id, "passphrase", passphrase);
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        if !self.persist {
+            return Ok(());
+        }
+        let path = database_path();
+        let mut store = Store::open(&path).map_err(|error| error.to_string())?;
+        store
+            .replace_all(&self.hosts, &self.tunnels, &self.groups)
+            .map_err(|error| error.to_string())?;
+        store
+            .save_setting("language", self.settings.language.code())
+            .map_err(|error| error.to_string())?;
+        store
+            .save_setting(
+                "auto_reconnect",
+                if self.settings.auto_reconnect {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        store
+            .save_setting("font_size", &self.settings.font_size.to_string())
+            .map_err(|error| error.to_string())?;
+        store
+            .save_setting(
+                "terminal_font_size",
+                &self.settings.terminal_font_size.to_string(),
+            )
+            .map_err(|error| error.to_string())?;
+        store
+            .save_setting("download_dir", &self.settings.download_dir)
+            .map_err(|error| error.to_string())?;
+        store
+            .save_setting("osc52", if self.settings.osc52 { "1" } else { "0" })
+            .map_err(|error| error.to_string())?;
+        store
+            .save_setting("scrollback", &self.settings.scrollback.to_string())
+            .map_err(|error| error.to_string())?;
+        store
+            .save_setting(
+                "connect_timeout",
+                &self.settings.connect_timeout.to_string(),
+            )
+            .map_err(|error| error.to_string())?;
+        store
+            .save_setting("keepalive", &self.settings.keepalive.to_string())
+            .map_err(|error| error.to_string())?;
+        // Keep a snapshot so an accidentally deleted database can be restored.
+        let _ = store.backup_to(path.with_extension("db.bak"));
+        Ok(())
+    }
+
+    pub fn demo() -> Self {
+        Self::demo_with_lang(Language::default())
+    }
+
+    pub fn demo_with_lang(language: Language) -> Self {
+        let hosts = mock::hosts(language);
+        let groups = derive_groups(&hosts);
+        let tabs = mock::tabs();
+        let active_tab = tabs.first().map(|tab| tab.id);
+        let mut terminals = HashMap::new();
+        for tab in &tabs {
+            let mut buffer = TerminalBuffer::new(100, 30);
+            if let Some(host) = hosts.iter().find(|host| host.id == tab.host_id) {
+                buffer.feed(mock::demo_terminal(host).as_bytes());
+            }
+            terminals.insert(tab.id, buffer);
+        }
+        Self {
+            persist: false,
+            hosts,
+            groups,
+            tabs,
+            active_tab,
+            next_tab_id: 3,
+            search: String::new(),
+            left_open: true,
+            right_tab: RightTab::Info,
+            right_open: true,
+            settings: UiSettings {
+                language,
+                ..UiSettings::default()
+            },
+            tunnels: mock::tunnels(),
+            tunnel_draft: TunnelDraft::default(),
+            tunnel_dialog: None,
+            tunnel_edit: None,
+            terminals,
+            sftp_entries: Vec::new(),
+            sftp_path: "/".into(),
+            sftp_host: None,
+            sftp_selected: None,
+            sftp_loading: false,
+            sftp_error: None,
+            sftp_request_seq: 0,
+            sftp_last_request: 0,
+            sftp_name: String::new(),
+            sftp_confirm_delete: None,
+            sftp_transfers: Vec::new(),
+            sftp_transfer_seq: 0,
+            logs: Vec::new(),
+            vault: None,
+            vault_error: None,
+            recovered_from_backup: false,
+        }
+    }
+
+    pub fn open_new_tunnel(&mut self, host_id: HostId) {
+        self.tunnel_dialog = Some(host_id);
+        self.tunnel_edit = None;
+        self.tunnel_draft = TunnelDraft::default();
+    }
+
+    pub fn begin_edit_tunnel(&mut self, tunnel_id: u64) {
+        let Some(tunnel) = self.tunnels.iter().find(|tunnel| tunnel.id == tunnel_id) else {
+            return;
+        };
+        self.tunnel_dialog = Some(tunnel.host_id);
+        self.tunnel_edit = Some(tunnel.id);
+        self.tunnel_draft = TunnelDraft {
+            name: tunnel.name.clone(),
+            local_port: tunnel.local_port,
+            remote_host: tunnel.remote_host.clone(),
+            remote_port: tunnel.remote_port,
+        };
+    }
+
+    pub fn log(&mut self, level: LogLevel, message: impl Into<String>) {
+        const MAX_LOGS: usize = 500;
+        self.logs.push(LogEntry {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            level,
+            message: message.into(),
+        });
+        if self.logs.len() > MAX_LOGS {
+            let overflow = self.logs.len() - MAX_LOGS;
+            self.logs.drain(..overflow);
+        }
+    }
+
+    pub fn active_tab(&self) -> Option<&SessionTab> {
+        self.active_tab
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+    }
+
+    pub fn active_host(&self) -> Option<&Host> {
+        self.active_tab()
+            .and_then(|tab| self.hosts.iter().find(|host| host.id == tab.host_id))
+    }
+
+    pub fn open_host(&mut self, host_id: HostId) -> Option<u64> {
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.host_id == host_id) {
+            self.active_tab = Some(tab.id);
+            return Some(tab.id);
+        }
+        let host = self.hosts.iter().find(|host| host.id == host_id)?;
+        let tab = SessionTab {
+            id: self.next_tab_id,
+            host_id,
+            title: host.alias.clone(),
+            status: HostStatus::Connecting,
+        };
+        self.next_tab_id += 1;
+        let tab_id = tab.id;
+        self.active_tab = Some(tab_id);
+        self.tabs.push(tab);
+        self.terminals.insert(tab_id, TerminalBuffer::new(100, 30));
+        Some(tab_id)
+    }
+
+    pub fn close_tab(&mut self, tab_id: u64) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        self.tabs.remove(index);
+        self.terminals.remove(&tab_id);
+        if self.active_tab == Some(tab_id) {
+            self.active_tab = self
+                .tabs
+                .get(index.saturating_sub(1))
+                .or_else(|| self.tabs.first())
+                .map(|tab| tab.id);
+        }
+    }
+
+    /// Remove a host, its tabs, terminals, and tunnel definitions.
+    /// Returns the tab ids and tunnel ids the runtime must close/stop.
+    pub fn remove_host(&mut self, host_id: HostId) -> (Vec<u64>, Vec<u64>) {
+        let tab_ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.host_id == host_id)
+            .map(|tab| tab.id)
+            .collect();
+        for tab_id in &tab_ids {
+            self.close_tab(*tab_id);
+        }
+        let tunnel_ids: Vec<u64> = self
+            .tunnels
+            .iter()
+            .filter(|tunnel| tunnel.host_id == host_id)
+            .map(|tunnel| tunnel.id)
+            .collect();
+        self.tunnels.retain(|tunnel| tunnel.host_id != host_id);
+        self.hosts.retain(|host| host.id != host_id);
+        (tab_ids, tunnel_ids)
+    }
+
+    pub fn ensure_group(&mut self, group: &str) {
+        let group = group.trim();
+        if group.is_empty() {
+            return;
+        }
+        if !self.groups.iter().any(|existing| existing == group) {
+            self.groups.push(group.to_owned());
+        }
+    }
+
+    /// Rename a group and move it to the 1-based position `order`.
+    pub fn edit_group(
+        &mut self,
+        old: &str,
+        new: &str,
+        order: usize,
+        lang: Language,
+    ) -> Result<(), String> {
+        let new = new.trim();
+        if new.is_empty() {
+            return Err(lang
+                .text("分组名不能为空", "Group name cannot be empty")
+                .into());
+        }
+        if new != old && self.groups.iter().any(|group| group == new) {
+            return Err(lang
+                .text("分组名已存在", "Group name already exists")
+                .into());
+        }
+        if let Some(index) = self.groups.iter().position(|group| group == old) {
+            self.groups.remove(index);
+        }
+        for host in &mut self.hosts {
+            if host.group == old {
+                host.group = new.to_owned();
+            }
+        }
+        let target = order.saturating_sub(1).min(self.groups.len());
+        self.groups.insert(target, new.to_owned());
+        self.save()
+    }
+
+    pub fn rename_group(&mut self, old: &str, new: &str, lang: Language) -> Result<(), String> {
+        let order = self
+            .groups
+            .iter()
+            .position(|group| group == old)
+            .map_or(1, |index| index + 1);
+        self.edit_group(old, new, order, lang)
+    }
+
+    pub fn delete_group(&mut self, group: &str) {
+        for host in &mut self.hosts {
+            if host.group == group {
+                host.group = UNGROUPED.into();
+            }
+        }
+        self.groups.retain(|existing| existing != group);
+        if self.hosts.iter().any(|host| host.group == UNGROUPED) {
+            self.ensure_group(UNGROUPED);
+        }
+        let _ = self.save();
+    }
+
+    pub fn upsert_host(&mut self, host: Host) {
+        self.ensure_group(&host.group);
+        if let Some(existing) = self.hosts.iter_mut().find(|entry| entry.id == host.id) {
+            *existing = host;
+        } else {
+            self.hosts.push(host);
+        }
+    }
+
+    pub fn next_host_id(&self) -> u64 {
+        self.hosts.iter().map(|host| host.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn next_sftp_request(&mut self) -> u64 {
+        self.sftp_request_seq += 1;
+        self.sftp_last_request = self.sftp_request_seq;
+        self.sftp_request_seq
+    }
+
+    pub fn next_transfer_id(&mut self) -> u64 {
+        self.sftp_transfer_seq += 1;
+        self.sftp_transfer_seq
+    }
+
+    pub fn add_transfer(&mut self, file: String) -> u64 {
+        let id = self.next_transfer_id();
+        self.sftp_transfers.push(SftpTransfer {
+            id,
+            file,
+            transferred: 0,
+            total: 0,
+            status: TransferStatus::Running,
+            error: None,
+        });
+        id
+    }
+
+    pub fn active_host_tunnels(&self) -> Vec<&Tunnel> {
+        let Some(host) = self.active_host() else {
+            return vec![];
+        };
+        self.tunnels
+            .iter()
+            .filter(|tunnel| tunnel.host_id == host.id)
+            .collect()
+    }
+}
+
+pub fn derive_groups(hosts: &[Host]) -> Vec<String> {
+    let mut groups: Vec<String> = Vec::new();
+    for host in hosts {
+        let group = host.group.trim();
+        if !group.is_empty() && !groups.iter().any(|existing| existing == group) {
+            groups.push(group.to_owned());
+        }
+    }
+    if groups.is_empty() {
+        groups.push(UNGROUPED.into());
+    }
+    groups
+}
+
+fn secret_context(host_id: HostId, kind: &str) -> String {
+    format!("termgate:host:{host_id}:{kind}")
+}
+
+fn write_secret(
+    vault: &SecretVault,
+    store: &Store,
+    host_id: HostId,
+    kind: &str,
+    value: Option<&str>,
+) {
+    let result = match value {
+        Some(value) => vault
+            .encrypt(&secret_context(host_id, kind), value)
+            .map_err(|error| error.to_string())
+            .and_then(|blob| {
+                store
+                    .save_secret(host_id, kind, &blob)
+                    .map_err(|error| error.to_string())
+            }),
+        None => store
+            .delete_secret(host_id, kind)
+            .map_err(|error| error.to_string()),
+    };
+    let _ = result;
+}
+
+pub fn status_color(status: HostStatus) -> eframe::egui::Color32 {
+    use crate::theme;
+    match status {
+        HostStatus::Connected => theme::GREEN,
+        HostStatus::Connecting => theme::ACCENT,
+        HostStatus::Disconnected => theme::FAINT,
+        HostStatus::Error => theme::RED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_state_never_contains_passwords() {
+        let mut state = AppState::demo();
+        state.hosts[0].password = Some("super-secret".into());
+        let saved = PersistedState {
+            hosts: state.hosts.clone(),
+            tunnels: state.tunnels.clone(),
+        };
+        let text = serde_json::to_string(&saved).unwrap();
+        assert!(!text.contains("super-secret"));
+        let back: PersistedState = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.hosts.len(), state.hosts.len());
+        assert_eq!(back.tunnels.len(), state.tunnels.len());
+        assert!(back.hosts[0].password.is_none());
+    }
+}

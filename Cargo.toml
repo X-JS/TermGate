@@ -1,0 +1,22 @@
+[workspace]
+members = ["crates/termgate-core", "crates/termgate-gui"]
+resolver = "2"
+
+[package]
+name = "termgate"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone SSH workspace"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+termgate-gui = { path = "crates/termgate-gui" }
+
+[[bin]]
+name = "termgate"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+strip = true
