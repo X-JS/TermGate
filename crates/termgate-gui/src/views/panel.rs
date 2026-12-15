@@ -917,12 +917,13 @@ fn logs(ui: &mut egui::Ui, state: &mut AppState) {
 }
 
 fn log_layout_job(entry: &LogEntry) -> egui::text::LayoutJob {
+    let font_id = egui::FontId::proportional(scaled(10.5));
     let mut job = egui::text::LayoutJob::default();
     job.append(
         &entry.time,
         0.0,
         egui::text::TextFormat {
-            font_id: egui::FontId::monospace(scaled(9.0)),
+            font_id: font_id.clone(),
             color: FAINT,
             ..Default::default()
         },
@@ -936,7 +937,7 @@ fn log_layout_job(entry: &LogEntry) -> egui::text::LayoutJob {
             &format!(" [{alias}]"),
             scaled(5.0),
             egui::text::TextFormat {
-                font_id: egui::FontId::proportional(scaled(10.0)),
+                font_id: font_id.clone(),
                 color: ACCENT,
                 ..Default::default()
             },
@@ -951,7 +952,7 @@ fn log_layout_job(entry: &LogEntry) -> egui::text::LayoutJob {
         &format!(" {}", entry.message),
         scaled(5.0),
         egui::text::TextFormat {
-            font_id: egui::FontId::proportional(scaled(10.5)),
+            font_id,
             color,
             ..Default::default()
         },
@@ -1060,5 +1061,31 @@ mod tests {
         let job = log_layout_job(&entry(None));
         assert_eq!(job.text, "14:40:27 Connected");
         assert_eq!(job.sections.len(), 2);
+    }
+
+    #[test]
+    fn log_layout_job_uses_uniform_font() {
+        let job = log_layout_job(&entry(Some("web-01")));
+        let expected = egui::FontId::proportional(scaled(10.5));
+        assert!(
+            job.sections
+                .iter()
+                .all(|section| section.format.font_id == expected)
+        );
+    }
+
+    #[test]
+    fn log_time_width_is_stable_across_digits() {
+        let ctx = egui::Context::default();
+        let font_id = egui::FontId::proportional(scaled(10.5));
+        let width = |text: &str| {
+            ctx.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap(text.to_owned(), font_id.clone(), egui::Color32::WHITE)
+                    .rect
+                    .width()
+            })
+        };
+        assert!((width("14:40:27") - width("14:43:38")).abs() < 0.01);
     }
 }
