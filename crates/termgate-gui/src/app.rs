@@ -1272,6 +1272,19 @@ impl TermGateApp {
                         {
                             self.group_manager.open = true;
                         }
+                        let logs_open = self.state.logs_open;
+                        let logs_text =
+                            RichText::new(lang.text("日志", "Logs")).size(scaled(11.5));
+                        let mut logs_button = egui::Button::new(logs_text);
+                        if logs_open {
+                            logs_button = logs_button.fill(ACCENT_SOFT);
+                        }
+                        if ui
+                            .add_sized([scaled(64.0), scaled(30.0)], logs_button)
+                            .clicked()
+                        {
+                            self.state.logs_open = !logs_open;
+                        }
                     });
                 });
             });
@@ -1491,6 +1504,23 @@ impl TermGateApp {
             });
     }
 
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.state.logs_open {
+            return;
+        }
+        egui::Panel::bottom("log-panel")
+            .resizable(true)
+            .default_size(scaled(180.0))
+            .min_size(scaled(80.0))
+            .max_size(scaled(420.0))
+            .frame(
+                Frame::default()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(14, 8)),
+            )
+            .show(ui, |ui| views::panel::all_logs(ui, &mut self.state));
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         let lang = self.state.settings.language;
         let action = self
@@ -1660,6 +1690,7 @@ impl eframe::App for TermGateApp {
 
         self.top_bar(ui);
         self.status_bar(ui);
+        self.log_panel(ui);
         self.left_panel(ui);
         self.right_panel(ui, &ctx);
         self.central(ui);

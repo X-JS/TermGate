@@ -897,18 +897,52 @@ fn logs(ui: &mut egui::Ui, state: &mut AppState) {
         });
     });
     ui.add_space(4.0);
+    let entries = state
+        .active_host()
+        .map(|host| host.id)
+        .map(|host_id| state.logs_for_host(host_id))
+        .unwrap_or_default();
+    log_entries(ui, lang, &entries);
+}
+
+pub fn all_logs(ui: &mut egui::Ui, state: &mut AppState) {
+    let lang = state.settings.language;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(lang.text("全部日志", "All logs"))
+                .size(scaled(10.5))
+                .color(MUTED),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(lang.text("清空", "Clear")).size(scaled(10.0)))
+                        .frame(false),
+                )
+                .clicked()
+            {
+                state.clear_all_logs();
+            }
+        });
+    });
+    ui.add_space(4.0);
+    let entries: Vec<&LogEntry> = state.logs.iter().collect();
+    log_entries(ui, lang, &entries);
+}
+
+fn log_entries(ui: &mut egui::Ui, lang: Language, entries: &[&LogEntry]) {
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show(ui, |ui| {
-            if state.logs.is_empty() {
+            if entries.is_empty() {
                 ui.label(
                     RichText::new(lang.text("暂无日志", "No logs yet"))
                         .size(scaled(10.5))
                         .color(FAINT),
                 );
             }
-            for entry in &state.logs {
+            for entry in entries {
                 ui.horizontal_wrapped(|ui| {
                     ui.add(egui::Label::new(log_layout_job(entry)).wrap());
                 });
