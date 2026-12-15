@@ -1,8 +1,12 @@
+use std::sync::Mutex;
+
 use termgate_core::model::Host;
 use termgate_core::store::Store;
 use termgate_gui::i18n::{Language, UNGROUPED};
 use termgate_gui::mock::LogLevel;
 use termgate_gui::state::AppState;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn opening_an_existing_host_reuses_its_tab() {
@@ -107,7 +111,29 @@ fn closing_the_active_tab_selects_a_neighbor() {
 }
 
 #[test]
+fn fresh_install_starts_with_empty_state() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("termgate-fresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // SAFETY: serialized by ENV_LOCK for tests that read TERMGATE_DATA_DIR.
+    unsafe { std::env::set_var("TERMGATE_DATA_DIR", &dir) };
+    let state = AppState::load();
+    unsafe { std::env::remove_var("TERMGATE_DATA_DIR") };
+
+    assert!(state.persist);
+    assert!(state.hosts.is_empty());
+    assert!(state.tabs.is_empty());
+    assert!(state.tunnels.is_empty());
+    assert!(state.terminals.is_empty());
+    assert!(state.groups.iter().all(|group| group == UNGROUPED));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn missing_database_is_restored_from_backup() {
+    let _guard = ENV_LOCK.lock().unwrap();
     let dir = std::env::temp_dir().join(format!("termgate-restore-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

@@ -265,7 +265,7 @@ impl AppState {
         let db_existed = db_path.exists();
         let legacy = legacy_state_path();
         if !db_existed && !legacy.exists() {
-            let mut state = Self::demo();
+            let mut state = Self::empty_with_lang(Language::default());
             state.persist = true;
             state.restore_secrets();
             return state;
@@ -305,14 +305,14 @@ impl AppState {
         if !db_existed && hosts.is_empty() && tunnels.is_empty() {
             drop(store);
             let _ = std::fs::remove_file(&db_path);
-            let mut state = Self::demo_with_lang(language);
+            let mut state = Self::empty_with_lang(language);
             state.settings = settings;
             state.persist = true;
             state.restore_secrets();
             return state;
         }
 
-        let mut state = Self::demo_with_lang(language);
+        let mut state = Self::empty_with_lang(language);
         state.settings = settings;
         if db_existed || !hosts.is_empty() || !tunnels.is_empty() {
             state.hosts = hosts;
@@ -449,30 +449,14 @@ impl AppState {
         Ok(())
     }
 
-    pub fn demo() -> Self {
-        Self::demo_with_lang(Language::default())
-    }
-
-    pub fn demo_with_lang(language: Language) -> Self {
-        let hosts = mock::hosts(language);
-        let groups = derive_groups(&hosts);
-        let tabs = mock::tabs();
-        let active_tab = tabs.first().map(|tab| tab.id);
-        let mut terminals = HashMap::new();
-        for tab in &tabs {
-            let mut buffer = TerminalBuffer::new(100, 30);
-            if let Some(host) = hosts.iter().find(|host| host.id == tab.host_id) {
-                buffer.feed(mock::demo_terminal(host).as_bytes());
-            }
-            terminals.insert(tab.id, buffer);
-        }
+    pub fn empty_with_lang(language: Language) -> Self {
         Self {
             persist: false,
-            hosts,
-            groups,
-            tabs,
-            active_tab,
-            next_tab_id: 3,
+            hosts: Vec::new(),
+            groups: derive_groups(&[]),
+            tabs: Vec::new(),
+            active_tab: None,
+            next_tab_id: 1,
             search: String::new(),
             left_open: true,
             right_tab: RightTab::Info,
@@ -482,12 +466,12 @@ impl AppState {
                 language,
                 ..UiSettings::default()
             },
-            tunnels: mock::tunnels(),
+            tunnels: Vec::new(),
             retired_tunnels: HashMap::new(),
             tunnel_draft: TunnelDraft::default(),
             tunnel_dialog: None,
             tunnel_edit: None,
-            terminals,
+            terminals: HashMap::new(),
             sftp_entries: Vec::new(),
             sftp_path: "/".into(),
             sftp_host: None,
@@ -505,6 +489,34 @@ impl AppState {
             vault_error: None,
             recovered_from_backup: false,
         }
+    }
+
+    pub fn demo() -> Self {
+        Self::demo_with_lang(Language::default())
+    }
+
+    pub fn demo_with_lang(language: Language) -> Self {
+        let hosts = mock::hosts(language);
+        let groups = derive_groups(&hosts);
+        let tabs = mock::tabs();
+        let active_tab = tabs.first().map(|tab| tab.id);
+        let mut terminals = HashMap::new();
+        for tab in &tabs {
+            let mut buffer = TerminalBuffer::new(100, 30);
+            if let Some(host) = hosts.iter().find(|host| host.id == tab.host_id) {
+                buffer.feed(mock::demo_terminal(host).as_bytes());
+            }
+            terminals.insert(tab.id, buffer);
+        }
+        let mut state = Self::empty_with_lang(language);
+        state.hosts = hosts;
+        state.groups = groups;
+        state.tabs = tabs;
+        state.active_tab = active_tab;
+        state.next_tab_id = 3;
+        state.terminals = terminals;
+        state.tunnels = mock::tunnels();
+        state
     }
 
     pub fn open_new_tunnel(&mut self, host_id: HostId) {
