@@ -16,6 +16,34 @@ pub struct GroupManager {
     pub error: Option<String>,
 }
 
+impl GroupManager {
+    pub fn request_delete(&mut self, group: &str, count: usize, lang: Language) {
+        if count > 0 {
+            self.delete = None;
+            self.error = Some(
+                lang.text(
+                    "分组中存在主机成员，不能删除分组",
+                    "This group still contains hosts and cannot be deleted",
+                )
+                .to_owned(),
+            );
+        } else {
+            self.error = None;
+            self.delete = Some(group.to_owned());
+        }
+    }
+
+    pub fn cancel_delete(&mut self) {
+        self.delete = None;
+        self.error = None;
+    }
+
+    pub fn reset_delete_state(&mut self) {
+        self.delete = None;
+        self.error = None;
+    }
+}
+
 pub enum Action {
     Add(String),
     Edit {
@@ -124,7 +152,7 @@ pub fn show(
                             .button(RichText::new(lang.text("取消", "Cancel")).size(scaled(10.5)))
                             .clicked()
                         {
-                            manager.delete = None;
+                            manager.cancel_delete();
                         }
                     } else {
                         ui.label(
@@ -153,18 +181,7 @@ pub fn show(
                                 )
                                 .clicked()
                             {
-                                if count > 0 {
-                                    manager.error = Some(
-                                        lang.text(
-                                            "分组中存在主机成员，不能删除分组",
-                                            "This group still contains hosts and cannot be deleted",
-                                        )
-                                        .to_owned(),
-                                    );
-                                } else {
-                                    manager.error = None;
-                                    manager.delete = Some(group.clone());
-                                }
+                                manager.request_delete(group, count, lang);
                             }
                             if ui
                                 .add(
@@ -208,6 +225,9 @@ pub fn show(
 
     if close {
         open = false;
+    }
+    if !open {
+        manager.reset_delete_state();
     }
     manager.open = open;
 
@@ -323,4 +343,42 @@ pub fn show(
     }
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_delete_rejects_non_empty_group_and_clears_pending_delete() {
+        let mut manager = GroupManager::default();
+        manager.delete = Some("Empty".into());
+        manager.request_delete("Production", 2, Language::English);
+        assert!(manager.delete.is_none());
+        assert!(manager.error.as_deref().unwrap().contains("cannot be deleted"));
+    }
+
+    #[test]
+    fn request_delete_accepts_empty_group_and_clears_error() {
+        let mut manager = GroupManager::default();
+        manager.error = Some("old".into());
+        manager.request_delete("Empty", 0, Language::English);
+        assert_eq!(manager.delete.as_deref(), Some("Empty"));
+        assert!(manager.error.is_none());
+    }
+
+    #[test]
+    fn cancel_and_reset_clear_delete_and_error() {
+        let mut manager = GroupManager::default();
+        manager.delete = Some("Empty".into());
+        manager.error = Some("err".into());
+        manager.cancel_delete();
+        assert!(manager.delete.is_none());
+        assert!(manager.error.is_none());
+        manager.delete = Some("Empty".into());
+        manager.error = Some("err".into());
+        manager.reset_delete_state();
+        assert!(manager.delete.is_none());
+        assert!(manager.error.is_none());
+    }
 }

@@ -49,7 +49,7 @@ The primary target platform is Windows. The UI loads Microsoft YaHei (CJK) and C
 - **Interactive terminal**: real PTY, input/output, window resize, ANSI/256-color/true color, cursor and scrollback; parsed with `vt100`.
 - **Host management**: create/edit/delete, search, groups, tags, connection status.
 - **UI language**: switch between English and 中文 in Settings, English by default; the choice is stored in SQLite.
-- **Group management**: the "Groups" entry in the top right can create, rename, reorder and delete groups; deleting a group moves its hosts to "Ungrouped".
+- **Group management**: the "Groups" entry in the top right can create, rename, reorder and delete groups; groups that still contain hosts cannot be deleted, only empty groups can be deleted.
 - **Local port forwarding**: `127.0.0.1:<local> → remote:port`, with tunnel naming, editing, start/stop, live status and real data forwarding; a running tunnel must be stopped before it can be edited or deleted.
 - **Auto reconnect**: when enabled in Settings, an unexpected disconnect retries with 2/5/10/30 s backoff; manual "Close", a clean shell exit or closing the tab does not trigger it.
 - **SFTP**: browse remote directories, upload files/directories, download, create directory, delete and rename; transfer progress and cancellation, native file dialogs. SFTP never connects automatically — click "Connect SFTP" in the session panel.
