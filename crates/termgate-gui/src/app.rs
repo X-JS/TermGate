@@ -498,23 +498,34 @@ impl TermGateApp {
                         }
                     }
                     let error = error.map(|error| crate::i18n::backend_error(lang, &error));
-                    let tunnel_host = self
-                        .state
-                        .tunnels
-                        .iter()
-                        .find(|tunnel| tunnel.id == id)
-                        .map(|tunnel| tunnel.host_id);
+                    let tunnel_log_host = self.state.tunnel_log_host(id);
                     let label = self
                         .state
                         .tunnels
                         .iter()
                         .find(|tunnel| tunnel.id == id)
                         .map(tunnel_label)
+                        .or_else(|| {
+                            self.state
+                                .retired_tunnel(id)
+                                .map(|info| tunnel_label(&info.tunnel))
+                        })
                         .unwrap_or_else(|| format!("#{id}"));
+                    let log_tunnel =
+                        |state: &mut AppState, level: LogLevel, message: String| {
+                            match &tunnel_log_host {
+                                Some((host_id, alias)) => state.log_host_with_alias(
+                                    *host_id,
+                                    alias.clone(),
+                                    level,
+                                    message,
+                                ),
+                                None => state.log(level, message),
+                            }
+                        };
                     match status {
-                        TunnelStatus::Forwarding => log_scoped(
+                        TunnelStatus::Forwarding => log_tunnel(
                             &mut self.state,
-                            tunnel_host,
                             LogLevel::Info,
                             if lang.is_zh() {
                                 format!("隧道已启动：{label}")
@@ -524,9 +535,8 @@ impl TermGateApp {
                         ),
                         TunnelStatus::Failed => {
                             let detail = error.clone().unwrap_or_default();
-                            log_scoped(
+                            log_tunnel(
                                 &mut self.state,
-                                tunnel_host,
                                 LogLevel::Error,
                                 if lang.is_zh() {
                                     format!("隧道启动失败：{label}：{detail}")
@@ -535,9 +545,8 @@ impl TermGateApp {
                                 },
                             );
                         }
-                        TunnelStatus::Stopped => log_scoped(
+                        TunnelStatus::Stopped => log_tunnel(
                             &mut self.state,
-                            tunnel_host,
                             LogLevel::Info,
                             if lang.is_zh() {
                                 format!("隧道已停止：{label}")
@@ -545,9 +554,8 @@ impl TermGateApp {
                                 format!("Tunnel stopped: {label}")
                             },
                         ),
-                        TunnelStatus::Disconnected => log_scoped(
+                        TunnelStatus::Disconnected => log_tunnel(
                             &mut self.state,
-                            tunnel_host,
                             LogLevel::Warn,
                             if lang.is_zh() {
                                 format!("隧道已断开：{label}")
@@ -555,6 +563,14 @@ impl TermGateApp {
                                 format!("Tunnel disconnected: {label}")
                             },
                         ),
+                    }
+                    if matches!(
+                        status,
+                        TunnelStatus::Stopped
+                            | TunnelStatus::Failed
+                            | TunnelStatus::Disconnected
+                    ) {
+                        self.state.clear_retired_tunnel(id);
                     }
                     if let Some(error) = error {
                         self.notify(ctx, error);

@@ -100,6 +100,13 @@ pub struct SftpTransfer {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct RetiredTunnel {
+    pub host_id: HostId,
+    pub host_alias: String,
+    pub tunnel: Tunnel,
+}
+
 pub struct TerminalBuffer {
     pub parser: vt100::Parser,
     pub cols: u16,
@@ -150,6 +157,7 @@ pub struct AppState {
     pub right_open: bool,
     pub settings: UiSettings,
     pub tunnels: Vec<Tunnel>,
+    pub retired_tunnels: HashMap<u64, RetiredTunnel>,
     pub tunnel_draft: TunnelDraft,
     pub tunnel_dialog: Option<HostId>,
     pub tunnel_edit: Option<u64>,
@@ -473,6 +481,7 @@ impl AppState {
                 ..UiSettings::default()
             },
             tunnels: mock::tunnels(),
+            retired_tunnels: HashMap::new(),
             tunnel_draft: TunnelDraft::default(),
             tunnel_dialog: None,
             tunnel_edit: None,
@@ -548,7 +557,40 @@ impl AppState {
             .find(|host| host.id == host_id)
             .map(|host| host.alias.clone())
             .unwrap_or_default();
-        self.push_log(level, Some(host_id), Some(alias), message);
+        self.log_host_with_alias(host_id, alias, level, message);
+    }
+
+    pub fn log_host_with_alias(
+        &mut self,
+        host_id: HostId,
+        host_alias: impl Into<String>,
+        level: LogLevel,
+        message: impl Into<String>,
+    ) {
+        self.push_log(level, Some(host_id), Some(host_alias.into()), message);
+    }
+
+    pub fn retired_tunnel(&self, tunnel_id: u64) -> Option<&RetiredTunnel> {
+        self.retired_tunnels.get(&tunnel_id)
+    }
+
+    pub fn tunnel_log_host(&self, tunnel_id: u64) -> Option<(HostId, String)> {
+        if let Some(tunnel) = self.tunnels.iter().find(|tunnel| tunnel.id == tunnel_id) {
+            let alias = self
+                .hosts
+                .iter()
+                .find(|host| host.id == tunnel.host_id)
+                .map(|host| host.alias.clone())
+                .unwrap_or_default();
+            return Some((tunnel.host_id, alias));
+        }
+        self.retired_tunnels
+            .get(&tunnel_id)
+            .map(|info| (info.host_id, info.host_alias.clone()))
+    }
+
+    pub fn clear_retired_tunnel(&mut self, tunnel_id: u64) {
+        self.retired_tunnels.remove(&tunnel_id);
     }
 
     pub fn clear_host_logs(&mut self, host_id: HostId) {
@@ -622,6 +664,25 @@ impl AppState {
             .collect();
         for tab_id in &tab_ids {
             self.close_tab(*tab_id);
+        }
+        let host_alias = self
+            .hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .map(|host| host.alias.clone())
+            .unwrap_or_default();
+        let retired: Vec<RetiredTunnel> = self
+            .tunnels
+            .iter()
+            .filter(|tunnel| tunnel.host_id == host_id && tunnel.status != TunnelStatus::Stopped)
+            .map(|tunnel| RetiredTunnel {
+                host_id,
+                host_alias: host_alias.clone(),
+                tunnel: tunnel.clone(),
+            })
+            .collect();
+        for info in retired {
+            self.retired_tunnels.insert(info.tunnel.id, info);
         }
         let tunnel_ids: Vec<u64> = self
             .tunnels

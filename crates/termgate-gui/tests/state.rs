@@ -205,3 +205,32 @@ fn clearing_logs_without_active_session_clears_all() {
     state.clear_active_logs();
     assert!(state.logs.is_empty());
 }
+
+#[test]
+fn removing_host_retains_running_tunnel_log_context() {
+    use termgate_core::model::TunnelStatus;
+
+    let mut state = AppState::demo();
+    state.tunnels[2].status = TunnelStatus::Forwarding;
+    state.hosts[0].alias = "web-renamed".into();
+    state.remove_host(1);
+    let info = state.retired_tunnel(3).expect("retired tunnel metadata");
+    assert_eq!(info.host_id, 1);
+    assert_eq!(info.host_alias, "web-renamed");
+    assert_eq!(info.tunnel.name, "Web");
+    assert!(state.retired_tunnel(1).is_none());
+    assert_eq!(
+        state.tunnel_log_host(3),
+        Some((1, "web-renamed".to_owned()))
+    );
+}
+
+#[test]
+fn logging_with_alias_snapshot_keeps_deleted_host_tag() {
+    let mut state = AppState::demo();
+    state.remove_host(1);
+    state.log_host_with_alias(1, "web-01", LogLevel::Info, "tunnel stopped");
+    let entry = state.logs.last().unwrap();
+    assert_eq!(entry.host_id, Some(1));
+    assert_eq!(entry.host_alias.as_deref(), Some("web-01"));
+}
