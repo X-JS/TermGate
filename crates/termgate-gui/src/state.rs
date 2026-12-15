@@ -611,9 +611,8 @@ impl AppState {
     }
 
     pub fn clear_active_logs(&mut self) {
-        match self.active_host().map(|host| host.id) {
-            Some(host_id) => self.clear_host_logs(host_id),
-            None => self.clear_all_logs(),
+        if let Some(host_id) = self.active_host().map(|host| host.id) {
+            self.clear_host_logs(host_id);
         }
     }
 

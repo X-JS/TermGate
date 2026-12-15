@@ -878,6 +878,7 @@ fn tunnel_row(
 
 fn logs(ui: &mut egui::Ui, state: &mut AppState) {
     let lang = state.settings.language;
+    let has_active_host = state.active_host().is_some();
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(lang.text("当前会话日志", "Session log"))
@@ -885,12 +886,15 @@ fn logs(ui: &mut egui::Ui, state: &mut AppState) {
                 .color(MUTED),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(lang.text("清空", "Clear")).size(scaled(10.0)))
+            if has_active_host
+                && ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(lang.text("清空", "Clear")).size(scaled(10.0)),
+                        )
                         .frame(false),
-                )
-                .clicked()
+                    )
+                    .clicked()
             {
                 state.clear_active_logs();
             }

@@ -210,14 +210,16 @@ fn clearing_logs_for_active_session_keeps_other_hosts() {
 }
 
 #[test]
-fn clearing_logs_without_active_session_clears_all() {
+fn clearing_logs_without_active_session_keeps_all_logs() {
     let mut state = AppState::demo();
     state.tabs.clear();
     state.active_tab = None;
     state.log(LogLevel::Info, "global");
     state.log_host(1, LogLevel::Info, "one");
     state.clear_active_logs();
-    assert!(state.logs.is_empty());
+    assert_eq!(state.logs.len(), 2);
+    assert!(state.logs.iter().any(|e| e.host_id.is_none()));
+    assert!(state.logs.iter().any(|e| e.host_id == Some(1)));
 }
 
 #[test]
