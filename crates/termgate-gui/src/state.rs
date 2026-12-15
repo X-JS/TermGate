@@ -746,17 +746,21 @@ impl AppState {
         self.edit_group(old, new, order, lang)
     }
 
-    pub fn delete_group(&mut self, group: &str) {
-        for host in &mut self.hosts {
-            if host.group == group {
-                host.group = UNGROUPED.into();
-            }
+    pub fn delete_group(&mut self, group: &str, lang: Language) -> Result<(), String> {
+        if self.hosts.iter().any(|host| host.group == group) {
+            return Err(lang
+                .text(
+                    "分组中存在主机成员，不能删除分组",
+                    "This group still contains hosts and cannot be deleted",
+                )
+                .to_owned());
         }
         self.groups.retain(|existing| existing != group);
         if self.hosts.iter().any(|host| host.group == UNGROUPED) {
             self.ensure_group(UNGROUPED);
         }
         let _ = self.save();
+        Ok(())
     }
 
     pub fn upsert_host(&mut self, host: Host) {

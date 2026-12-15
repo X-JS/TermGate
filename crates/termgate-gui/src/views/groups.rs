@@ -47,8 +47,8 @@ pub fn show(
             ui.add_space(2.0);
             ui.label(
                 RichText::new(lang.text(
-                    "分组只影响主机列表的展示；删除分组会把主机移到“未分组”。",
-                    "Groups only affect the host list; deleting a group moves its hosts to Ungrouped.",
+                    "分组仅影响主机列表展示，只能删除不包含主机的空分组。",
+                    "Groups only affect the host list; only empty groups can be deleted.",
                 ))
                 .size(scaled(9.5))
                 .color(FAINT),
@@ -153,7 +153,18 @@ pub fn show(
                                 )
                                 .clicked()
                             {
-                                manager.delete = Some(group.clone());
+                                if count > 0 {
+                                    manager.error = Some(
+                                        lang.text(
+                                            "分组中存在主机成员，不能删除分组",
+                                            "This group still contains hosts and cannot be deleted",
+                                        )
+                                        .to_owned(),
+                                    );
+                                } else {
+                                    manager.error = None;
+                                    manager.delete = Some(group.clone());
+                                }
                             }
                             if ui
                                 .add(

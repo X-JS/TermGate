@@ -58,18 +58,32 @@ fn editing_a_group_can_change_its_order() {
 }
 
 #[test]
-fn deleting_a_group_moves_hosts_to_ungrouped() {
+fn deleting_a_group_with_hosts_is_rejected() {
     let mut state = AppState::demo();
-    state.delete_group("Production");
-    assert!(!state.groups.iter().any(|group| group == "Production"));
+    let err = state
+        .delete_group("Production", Language::English)
+        .unwrap_err();
+    assert!(err.contains("cannot be deleted"));
+    assert!(state.groups.iter().any(|group| group == "Production"));
+    assert!(state.hosts.iter().any(|host| host.group == "Production"));
+}
+
+#[test]
+fn deleting_an_empty_group_succeeds() {
+    let mut state = AppState::demo();
+    state.ensure_group("Empty");
+    state.delete_group("Empty", Language::English).unwrap();
+    assert!(!state.groups.iter().any(|group| group == "Empty"));
+}
+
+#[test]
+fn deleting_ungrouped_with_hosts_is_rejected() {
+    let mut state = AppState::demo();
+    state.ensure_group(UNGROUPED);
+    state.hosts[0].group = UNGROUPED.into();
+    let err = state.delete_group(UNGROUPED, Language::English).unwrap_err();
+    assert!(err.contains("cannot be deleted"));
     assert!(state.groups.iter().any(|group| group == UNGROUPED));
-    assert!(
-        state
-            .hosts
-            .iter()
-            .filter(|host| host.alias == "web-01")
-            .all(|host| host.group == UNGROUPED)
-    );
 }
 
 #[test]

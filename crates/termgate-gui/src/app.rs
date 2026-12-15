@@ -376,18 +376,24 @@ impl TermGateApp {
                     self.group_manager.error = None;
                 }
             }
-            Some(views::groups::Action::Delete(name)) => {
-                self.state.delete_group(&name);
-                self.group_manager.delete = None;
-                self.notify(
-                    ctx,
-                    if lang.is_zh() {
-                        format!("已删除分组 {name}")
-                    } else {
-                        format!("Deleted group {name}")
-                    },
-                );
-            }
+            Some(views::groups::Action::Delete(name)) => match self.state.delete_group(&name, lang) {
+                Ok(()) => {
+                    self.group_manager.delete = None;
+                    self.group_manager.error = None;
+                    self.notify(
+                        ctx,
+                        if lang.is_zh() {
+                            format!("已删除分组 {name}")
+                        } else {
+                            format!("Deleted group {name}")
+                        },
+                    );
+                }
+                Err(error) => {
+                    self.group_manager.delete = None;
+                    self.group_manager.error = Some(error);
+                }
+            },
             None => {}
         }
     }
