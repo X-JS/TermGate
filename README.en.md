@@ -6,6 +6,34 @@ A standalone SSH workspace built with Rust + egui. Real SSH connections, an inte
 
 [中文](README.md) · English
 
+## Screenshots
+
+The screenshots below show the Chinese UI; English can be selected in Settings.
+
+**New host** — alias, address, port, authentication and group in one form:
+
+![New host](screenshot/server_add.png)
+
+**Interactive terminal** — real SSH sessions with multiple tabs and a per-host session panel:
+
+![Interactive terminal](screenshot/server_connect.png)
+
+**SFTP file manager** — browse remote directories, upload, download, create, rename and delete:
+
+![SFTP file manager](screenshot/sftp.png)
+
+**Local port forwarding** — add and manage local tunnels for services such as MySQL:
+
+![Local port forwarding](screenshot/tunnels.png)
+
+**Session logs** — connections, disconnects, auto reconnect, tunnels and transfers in one place:
+
+![Session logs](screenshot/logs.png)
+
+**Settings** — language, font sizes, scrollback, connection parameters, auto reconnect and download directory:
+
+![Settings](screenshot/setting.png)
+
 ## Run
 
 ```sh

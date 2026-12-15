@@ -6,6 +6,32 @@
 
 基于 Rust + egui 的独立 SSH 工作台。当前已经打通真实 SSH 连接、交互式终端、本地端口转发隧道和 SFTP 文件管理。
 
+## 界面预览
+
+**新建主机** — 别名、地址、端口、认证方式与分组集中配置：
+
+![新建主机](screenshot/server_add.png)
+
+**交互式终端** — 真实 SSH 会话、多标签，右侧会话面板跟随当前主机：
+
+![交互式终端](screenshot/server_connect.png)
+
+**SFTP 文件管理** — 远端目录浏览、上传、下载、新建目录、重命名与删除：
+
+![SFTP 文件管理](screenshot/sftp.png)
+
+**本地端口转发** — 为 MySQL 等服务添加并管理本地隧道：
+
+![本地端口转发](screenshot/tunnels.png)
+
+**会话日志** — 连接、断开、自动重连、隧道与传输事件集中可查：
+
+![会话日志](screenshot/logs.png)
+
+**设置** — 语言、字号、滚动缓冲、连接参数、自动重连与下载目录：
+
+![设置](screenshot/setting.png)
+
 ## 运行
 
 ```sh
