@@ -260,3 +260,21 @@ fn running_tunnel_count_only_counts_forwarding_for_host() {
     assert_eq!(state.running_tunnel_count(2), 1);
     assert_eq!(state.running_tunnel_count(3), 0);
 }
+
+#[test]
+fn logs_open_is_hidden_by_default() {
+    let state = AppState::demo();
+    assert!(!state.logs_open);
+}
+
+#[test]
+fn logs_for_host_only_returns_that_host_entries() {
+    let mut state = AppState::demo();
+    state.log(LogLevel::Info, "global");
+    state.log_host(1, LogLevel::Info, "one");
+    state.log_host(2, LogLevel::Warn, "two");
+    let entries = state.logs_for_host(1);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].message, "one");
+    assert!(state.logs_for_host(3).is_empty());
+}

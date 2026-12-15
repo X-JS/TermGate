@@ -155,6 +155,7 @@ pub struct AppState {
     pub left_open: bool,
     pub right_tab: RightTab,
     pub right_open: bool,
+    pub logs_open: bool,
     pub settings: UiSettings,
     pub tunnels: Vec<Tunnel>,
     pub retired_tunnels: HashMap<u64, RetiredTunnel>,
@@ -476,6 +477,7 @@ impl AppState {
             left_open: true,
             right_tab: RightTab::Info,
             right_open: true,
+            logs_open: false,
             settings: UiSettings {
                 language,
                 ..UiSettings::default()
@@ -599,6 +601,13 @@ impl AppState {
 
     pub fn clear_all_logs(&mut self) {
         self.logs.clear();
+    }
+
+    pub fn logs_for_host(&self, host_id: HostId) -> Vec<&LogEntry> {
+        self.logs
+            .iter()
+            .filter(|entry| entry.host_id == Some(host_id))
+            .collect()
     }
 
     pub fn clear_active_logs(&mut self) {
