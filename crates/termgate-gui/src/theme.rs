@@ -198,7 +198,10 @@ pub fn style() -> egui::Style {
     visuals.menu_corner_radius = 8.0.into();
 
     style.visuals = visuals;
-    style.debug.show_unaligned = false;
+    #[cfg(debug_assertions)]
+    {
+        style.debug.show_unaligned = false;
+    }
     style.spacing.item_spacing = egui::vec2(8.0, 7.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size.y = 28.0;
