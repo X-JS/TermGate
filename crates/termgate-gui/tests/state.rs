@@ -1,6 +1,7 @@
 use termgate_core::model::Host;
 use termgate_core::store::Store;
 use termgate_gui::i18n::{Language, UNGROUPED};
+use termgate_gui::mock::LogLevel;
 use termgate_gui::state::AppState;
 
 #[test]
@@ -140,4 +141,35 @@ fn missing_database_is_restored_from_backup() {
     assert_eq!(reloaded.settings.connect_timeout, 42);
     assert_eq!(reloaded.settings.keepalive, 7);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn log_host_records_host_id_and_alias_snapshot() {
+    let mut state = AppState::demo();
+    state.log_host(1, LogLevel::Info, "connected");
+    state.hosts[0].alias = "renamed".into();
+    let entry = state.logs.last().unwrap();
+    assert_eq!(entry.host_id, Some(1));
+    assert_eq!(entry.host_alias.as_deref(), Some("web-01"));
+}
+
+#[test]
+fn clearing_one_host_logs_keeps_other_hosts_and_global_logs() {
+    let mut state = AppState::demo();
+    state.log(LogLevel::Info, "global");
+    state.log_host(1, LogLevel::Info, "one");
+    state.log_host(2, LogLevel::Info, "two");
+    state.clear_host_logs(1);
+    assert_eq!(state.logs.len(), 2);
+    assert!(state.logs.iter().any(|e| e.host_id == Some(2)));
+    assert!(state.logs.iter().any(|e| e.host_id.is_none()));
+}
+
+#[test]
+fn log_host_for_unknown_host_keeps_id_and_empty_alias() {
+    let mut state = AppState::demo();
+    state.log_host(999, LogLevel::Warn, "gone");
+    let entry = state.logs.last().unwrap();
+    assert_eq!(entry.host_id, Some(999));
+    assert_eq!(entry.host_alias.as_deref(), Some(""));
 }

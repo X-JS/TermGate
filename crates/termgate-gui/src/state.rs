@@ -515,17 +515,47 @@ impl AppState {
         };
     }
 
-    pub fn log(&mut self, level: LogLevel, message: impl Into<String>) {
+    fn push_log(
+        &mut self,
+        level: LogLevel,
+        host_id: Option<HostId>,
+        host_alias: Option<String>,
+        message: impl Into<String>,
+    ) {
         const MAX_LOGS: usize = 500;
         self.logs.push(LogEntry {
             time: chrono::Local::now().format("%H:%M:%S").to_string(),
             level,
+            host_id,
+            host_alias,
             message: message.into(),
         });
         if self.logs.len() > MAX_LOGS {
             let overflow = self.logs.len() - MAX_LOGS;
             self.logs.drain(..overflow);
         }
+    }
+
+    pub fn log(&mut self, level: LogLevel, message: impl Into<String>) {
+        self.push_log(level, None, None, message);
+    }
+
+    pub fn log_host(&mut self, host_id: HostId, level: LogLevel, message: impl Into<String>) {
+        let alias = self
+            .hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .map(|host| host.alias.clone())
+            .unwrap_or_default();
+        self.push_log(level, Some(host_id), Some(alias), message);
+    }
+
+    pub fn clear_host_logs(&mut self, host_id: HostId) {
+        self.logs.retain(|entry| entry.host_id != Some(host_id));
+    }
+
+    pub fn clear_all_logs(&mut self) {
+        self.logs.clear();
     }
 
     pub fn active_tab(&self) -> Option<&SessionTab> {

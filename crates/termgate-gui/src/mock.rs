@@ -1,4 +1,4 @@
-use termgate_core::model::{AuthKind, Host, HostStatus, SessionTab, Tunnel, TunnelStatus};
+use termgate_core::model::{AuthKind, Host, HostId, HostStatus, SessionTab, Tunnel, TunnelStatus};
 
 use crate::i18n::Language;
 
@@ -13,6 +13,8 @@ pub enum LogLevel {
 pub struct LogEntry {
     pub time: String,
     pub level: LogLevel,
+    pub host_id: Option<HostId>,
+    pub host_alias: Option<String>,
     pub message: String,
 }
 
