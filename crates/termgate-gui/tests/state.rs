@@ -234,3 +234,15 @@ fn logging_with_alias_snapshot_keeps_deleted_host_tag() {
     assert_eq!(entry.host_id, Some(1));
     assert_eq!(entry.host_alias.as_deref(), Some("web-01"));
 }
+
+#[test]
+fn running_tunnel_count_only_counts_forwarding_for_host() {
+    use termgate_core::model::TunnelStatus;
+    let mut state = AppState::demo();
+    state.tunnels[2].status = TunnelStatus::Forwarding;
+    state.tunnels[0].status = TunnelStatus::Forwarding;
+    state.tunnels[1].status = TunnelStatus::Disconnected;
+    assert_eq!(state.running_tunnel_count(1), 1);
+    assert_eq!(state.running_tunnel_count(2), 1);
+    assert_eq!(state.running_tunnel_count(3), 0);
+}

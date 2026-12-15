@@ -806,6 +806,15 @@ impl AppState {
             .filter(|tunnel| tunnel.host_id == host.id)
             .collect()
     }
+
+    pub fn running_tunnel_count(&self, host_id: HostId) -> usize {
+        self.tunnels
+            .iter()
+            .filter(|tunnel| {
+                tunnel.host_id == host_id && tunnel.status == TunnelStatus::Forwarding
+            })
+            .count()
+    }
 }
 
 pub fn derive_groups(hosts: &[Host]) -> Vec<String> {
