@@ -892,7 +892,7 @@ fn logs(ui: &mut egui::Ui, state: &mut AppState) {
                 )
                 .clicked()
             {
-                state.logs.clear();
+                state.clear_active_logs();
             }
         });
     });
@@ -920,6 +920,17 @@ fn logs(ui: &mut egui::Ui, state: &mut AppState) {
                             .font(egui::FontId::monospace(scaled(9.0)))
                             .color(FAINT),
                     );
+                    if let Some(alias) = entry
+                        .host_alias
+                        .as_deref()
+                        .filter(|alias| !alias.is_empty())
+                    {
+                        ui.label(
+                            RichText::new(format!("[{alias}]"))
+                                .size(scaled(10.0))
+                                .color(ACCENT),
+                        );
+                    }
                     ui.label(
                         RichText::new(&entry.message)
                             .size(scaled(10.5))

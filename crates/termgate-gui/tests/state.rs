@@ -181,3 +181,27 @@ fn sftp_transfer_records_host_id() {
     let transfer = state.sftp_transfers.iter().find(|t| t.id == id).unwrap();
     assert_eq!(transfer.host_id, 2);
 }
+
+#[test]
+fn clearing_logs_for_active_session_keeps_other_hosts() {
+    let mut state = AppState::demo();
+    let active = state.active_host().unwrap().id;
+    state.log(LogLevel::Info, "global");
+    state.log_host(active, LogLevel::Info, "active");
+    state.log_host(3, LogLevel::Info, "other");
+    state.clear_active_logs();
+    assert!(state.logs.iter().all(|e| e.host_id != Some(active)));
+    assert!(state.logs.iter().any(|e| e.host_id == Some(3)));
+    assert!(state.logs.iter().any(|e| e.host_id.is_none()));
+}
+
+#[test]
+fn clearing_logs_without_active_session_clears_all() {
+    let mut state = AppState::demo();
+    state.tabs.clear();
+    state.active_tab = None;
+    state.log(LogLevel::Info, "global");
+    state.log_host(1, LogLevel::Info, "one");
+    state.clear_active_logs();
+    assert!(state.logs.is_empty());
+}

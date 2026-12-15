@@ -559,6 +559,13 @@ impl AppState {
         self.logs.clear();
     }
 
+    pub fn clear_active_logs(&mut self) {
+        match self.active_host().map(|host| host.id) {
+            Some(host_id) => self.clear_host_logs(host_id),
+            None => self.clear_all_logs(),
+        }
+    }
+
     pub fn active_tab(&self) -> Option<&SessionTab> {
         self.active_tab
             .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
