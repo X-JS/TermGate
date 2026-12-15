@@ -210,6 +210,16 @@ impl TermGateApp {
             .find(|host| host.id == host_id)
             .map(|host| host.alias.clone())
             .unwrap_or_default();
+        let tunnel_ids: Vec<u64> = self
+            .state
+            .tunnels
+            .iter()
+            .filter(|tunnel| tunnel.host_id == host_id)
+            .map(|tunnel| tunnel.id)
+            .collect();
+        for tunnel_id in &tunnel_ids {
+            self.core.send(Command::TunnelStop { id: *tunnel_id });
+        }
         let lang = self.state.settings.language;
         self.state.log_host(
             host_id,
@@ -220,13 +230,10 @@ impl TermGateApp {
                 format!("Deleted host {alias}")
             },
         );
-        let (tab_ids, tunnel_ids) = self.state.remove_host(host_id);
+        let (tab_ids, _) = self.state.remove_host(host_id);
         for tab_id in tab_ids {
             self.reconnects.remove(&tab_id);
             self.core.send(Command::CloseTab { tab_id });
-        }
-        for tunnel_id in tunnel_ids {
-            self.core.send(Command::TunnelStop { id: tunnel_id });
         }
         let _ = self.state.save();
     }
@@ -246,6 +253,7 @@ impl TermGateApp {
             return;
         };
         let lang = self.state.settings.language;
+        let running_tunnels = self.state.running_tunnel_count(host_id);
         let mut confirm = false;
         let mut cancel = false;
         egui::Window::new(lang.text("删除主机", "Delete host"))
@@ -264,13 +272,33 @@ impl TermGateApp {
                     .size(scaled(12.5))
                     .color(TEXT),
                 );
+                let (description, color) = if running_tunnels > 0 {
+                    (
+                        if lang.is_zh() {
+                            format!(
+                                "该主机有 {running_tunnels} 条隧道正在运行。确认后将先停止这些隧道，再随主机一并删除。"
+                            )
+                        } else {
+                            format!(
+                                "This host has {running_tunnels} running tunnel(s). Confirming will stop them first and then delete them with the host."
+                            )
+                        },
+                        YELLOW,
+                    )
+                } else {
+                    (
+                        lang.text(
+                            "该主机的终端标签和隧道会被关闭，主机配置会从 SQLite 删除。",
+                            "Its terminal tabs and tunnels will be closed, and the host will be removed from SQLite.",
+                        )
+                        .to_owned(),
+                        MUTED,
+                    )
+                };
                 ui.label(
-                    RichText::new(lang.text(
-                        "该主机的终端标签和隧道会被关闭，主机配置会从 SQLite 删除。",
-                        "Its terminal tabs and tunnels will be closed, and the host will be removed from SQLite.",
-                    ))
-                    .size(scaled(10.0))
-                    .color(MUTED),
+                    RichText::new(description)
+                        .size(scaled(10.0))
+                        .color(color),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
