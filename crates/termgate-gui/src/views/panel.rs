@@ -4,7 +4,7 @@ use eframe::egui::{self, RichText, ScrollArea, vec2};
 use termgate_core::model::{Host, Tunnel, TunnelStatus};
 
 use crate::i18n::{Language, auth_label, group_label, host_status_label, tunnel_status_label};
-use crate::mock::LogLevel;
+use crate::mock::{LogEntry, LogLevel};
 use crate::state::{AppState, RightTab, TransferStatus};
 use crate::theme::*;
 
@@ -909,36 +909,54 @@ fn logs(ui: &mut egui::Ui, state: &mut AppState) {
                 );
             }
             for entry in &state.logs {
-                let color = match entry.level {
-                    LogLevel::Info => MUTED,
-                    LogLevel::Warn => YELLOW,
-                    LogLevel::Error => RED,
-                };
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(&entry.time)
-                            .font(egui::FontId::monospace(scaled(9.0)))
-                            .color(FAINT),
-                    );
-                    if let Some(alias) = entry
-                        .host_alias
-                        .as_deref()
-                        .filter(|alias| !alias.is_empty())
-                    {
-                        ui.label(
-                            RichText::new(format!("[{alias}]"))
-                                .size(scaled(10.0))
-                                .color(ACCENT),
-                        );
-                    }
-                    ui.label(
-                        RichText::new(&entry.message)
-                            .size(scaled(10.5))
-                            .color(color),
-                    );
+                    ui.add(egui::Label::new(log_layout_job(entry)).wrap());
                 });
             }
         });
+}
+
+fn log_layout_job(entry: &LogEntry) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &entry.time,
+        0.0,
+        egui::text::TextFormat {
+            font_id: egui::FontId::monospace(scaled(9.0)),
+            color: FAINT,
+            ..Default::default()
+        },
+    );
+    if let Some(alias) = entry
+        .host_alias
+        .as_deref()
+        .filter(|alias| !alias.is_empty())
+    {
+        job.append(
+            &format!(" [{alias}]"),
+            scaled(5.0),
+            egui::text::TextFormat {
+                font_id: egui::FontId::proportional(scaled(10.0)),
+                color: ACCENT,
+                ..Default::default()
+            },
+        );
+    }
+    let color = match entry.level {
+        LogLevel::Info => MUTED,
+        LogLevel::Warn => YELLOW,
+        LogLevel::Error => RED,
+    };
+    job.append(
+        &format!(" {}", entry.message),
+        scaled(5.0),
+        egui::text::TextFormat {
+            font_id: egui::FontId::proportional(scaled(10.5)),
+            color,
+            ..Default::default()
+        },
+    );
+    job
 }
 
 fn info(ui: &mut egui::Ui, host: Option<&Host>, lang: Language) {
@@ -1012,5 +1030,35 @@ fn human_size(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::{LogEntry, LogLevel};
+
+    fn entry(host_alias: Option<&str>) -> LogEntry {
+        LogEntry {
+            time: "14:40:27".into(),
+            level: LogLevel::Info,
+            host_id: host_alias.map(|_| 1),
+            host_alias: host_alias.map(str::to_owned),
+            message: "Connected".into(),
+        }
+    }
+
+    #[test]
+    fn log_layout_job_renders_host_tag_in_single_job() {
+        let job = log_layout_job(&entry(Some("web-01")));
+        assert_eq!(job.text, "14:40:27 [web-01] Connected");
+        assert_eq!(job.sections.len(), 3);
+    }
+
+    #[test]
+    fn log_layout_job_omits_missing_host_tag() {
+        let job = log_layout_job(&entry(None));
+        assert_eq!(job.text, "14:40:27 Connected");
+        assert_eq!(job.sections.len(), 2);
     }
 }
