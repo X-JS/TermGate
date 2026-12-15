@@ -92,6 +92,7 @@ pub enum TransferStatus {
 #[derive(Clone, Debug)]
 pub struct SftpTransfer {
     pub id: u64,
+    pub host_id: HostId,
     pub file: String,
     pub transferred: u64,
     pub total: u64,
@@ -714,10 +715,11 @@ impl AppState {
         self.sftp_transfer_seq
     }
 
-    pub fn add_transfer(&mut self, file: String) -> u64 {
+    pub fn add_transfer(&mut self, file: String, host_id: HostId) -> u64 {
         let id = self.next_transfer_id();
         self.sftp_transfers.push(SftpTransfer {
             id,
+            host_id,
             file,
             transferred: 0,
             total: 0,

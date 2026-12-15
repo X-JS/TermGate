@@ -746,7 +746,8 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
             let _ = state.save();
             if let Some(label) = log_label {
                 let lang = state.settings.language;
-                state.log(
+                state.log_host(
+                    host_id,
                     LogLevel::Info,
                     if lang.is_zh() {
                         if editing_now {

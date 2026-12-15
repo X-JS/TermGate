@@ -173,3 +173,11 @@ fn log_host_for_unknown_host_keeps_id_and_empty_alias() {
     assert_eq!(entry.host_id, Some(999));
     assert_eq!(entry.host_alias.as_deref(), Some(""));
 }
+
+#[test]
+fn sftp_transfer_records_host_id() {
+    let mut state = AppState::demo();
+    let id = state.add_transfer("file.txt".into(), 2);
+    let transfer = state.sftp_transfers.iter().find(|t| t.id == id).unwrap();
+    assert_eq!(transfer.host_id, 2);
+}

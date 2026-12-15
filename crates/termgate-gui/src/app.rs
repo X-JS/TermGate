@@ -38,6 +38,18 @@ struct ReconnectPlan {
     due: Option<f64>,
 }
 
+fn log_scoped(
+    state: &mut AppState,
+    host_id: Option<HostId>,
+    level: LogLevel,
+    message: impl Into<String>,
+) {
+    match host_id {
+        Some(host_id) => state.log_host(host_id, level, message),
+        None => state.log(level, message),
+    }
+}
+
 impl TermGateApp {
     #[allow(clippy::new_without_default)]
     pub fn new(ctx: &egui::Context) -> Self {
@@ -131,7 +143,8 @@ impl TermGateApp {
             host.status = HostStatus::Connecting;
         }
         let lang = self.state.settings.language;
-        self.state.log(
+        self.state.log_host(
+            host_id,
             LogLevel::Info,
             if lang.is_zh() {
                 format!("正在连接 {} ({})", host.alias, host.endpoint())
@@ -178,7 +191,8 @@ impl TermGateApp {
             .find(|host| host.id == host_id)
             .map(|host| host.alias.clone())
             .unwrap_or_default();
-        self.state.log(
+        self.state.log_host(
+            host_id,
             LogLevel::Info,
             if lang.is_zh() {
                 format!("已断开 {alias}")
@@ -196,6 +210,16 @@ impl TermGateApp {
             .find(|host| host.id == host_id)
             .map(|host| host.alias.clone())
             .unwrap_or_default();
+        let lang = self.state.settings.language;
+        self.state.log_host(
+            host_id,
+            LogLevel::Info,
+            if lang.is_zh() {
+                format!("已删除主机 {alias}")
+            } else {
+                format!("Deleted host {alias}")
+            },
+        );
         let (tab_ids, tunnel_ids) = self.state.remove_host(host_id);
         for tab_id in tab_ids {
             self.reconnects.remove(&tab_id);
@@ -205,15 +229,6 @@ impl TermGateApp {
             self.core.send(Command::TunnelStop { id: tunnel_id });
         }
         let _ = self.state.save();
-        let lang = self.state.settings.language;
-        self.state.log(
-            LogLevel::Info,
-            if lang.is_zh() {
-                format!("已删除主机 {alias}")
-            } else {
-                format!("Deleted host {alias}")
-            },
-        );
     }
 
     fn delete_confirmation(&mut self, ctx: &egui::Context) {
@@ -377,7 +392,8 @@ impl TermGateApp {
                         {
                             let alias = host.alias.clone();
                             let endpoint = host.endpoint();
-                            self.state.log(
+                            self.state.log_host(
+                                host_id,
                                 LogLevel::Info,
                                 if lang.is_zh() {
                                     if reconnected {
@@ -428,7 +444,8 @@ impl TermGateApp {
                         {
                             let alias = host.alias.clone();
                             if let Some(error) = &error {
-                                self.state.log(
+                                self.state.log_host(
+                                    host_id,
                                     LogLevel::Error,
                                     if lang.is_zh() {
                                         format!("{alias} 连接断开：{error}")
@@ -437,7 +454,8 @@ impl TermGateApp {
                                     },
                                 );
                             } else {
-                                self.state.log(
+                                self.state.log_host(
+                                    host_id,
                                     LogLevel::Warn,
                                     if lang.is_zh() {
                                         format!("{alias} 会话已关闭")
@@ -480,6 +498,12 @@ impl TermGateApp {
                         }
                     }
                     let error = error.map(|error| crate::i18n::backend_error(lang, &error));
+                    let tunnel_host = self
+                        .state
+                        .tunnels
+                        .iter()
+                        .find(|tunnel| tunnel.id == id)
+                        .map(|tunnel| tunnel.host_id);
                     let label = self
                         .state
                         .tunnels
@@ -488,7 +512,9 @@ impl TermGateApp {
                         .map(tunnel_label)
                         .unwrap_or_else(|| format!("#{id}"));
                     match status {
-                        TunnelStatus::Forwarding => self.state.log(
+                        TunnelStatus::Forwarding => log_scoped(
+                            &mut self.state,
+                            tunnel_host,
                             LogLevel::Info,
                             if lang.is_zh() {
                                 format!("隧道已启动：{label}")
@@ -498,7 +524,9 @@ impl TermGateApp {
                         ),
                         TunnelStatus::Failed => {
                             let detail = error.clone().unwrap_or_default();
-                            self.state.log(
+                            log_scoped(
+                                &mut self.state,
+                                tunnel_host,
                                 LogLevel::Error,
                                 if lang.is_zh() {
                                     format!("隧道启动失败：{label}：{detail}")
@@ -507,7 +535,9 @@ impl TermGateApp {
                                 },
                             );
                         }
-                        TunnelStatus::Stopped => self.state.log(
+                        TunnelStatus::Stopped => log_scoped(
+                            &mut self.state,
+                            tunnel_host,
                             LogLevel::Info,
                             if lang.is_zh() {
                                 format!("隧道已停止：{label}")
@@ -515,7 +545,9 @@ impl TermGateApp {
                                 format!("Tunnel stopped: {label}")
                             },
                         ),
-                        TunnelStatus::Disconnected => self.state.log(
+                        TunnelStatus::Disconnected => log_scoped(
+                            &mut self.state,
+                            tunnel_host,
                             LogLevel::Warn,
                             if lang.is_zh() {
                                 format!("隧道已断开：{label}")
@@ -545,7 +577,8 @@ impl TermGateApp {
                         }
                         if let Some(error) = &error {
                             let error = crate::i18n::backend_error(lang, error);
-                            self.state.log(
+                            self.state.log_host(
+                                host_id,
                                 LogLevel::Error,
                                 if lang.is_zh() {
                                     format!("读取远端目录失败：{error}")
@@ -561,9 +594,15 @@ impl TermGateApp {
                 }
                 Event::SftpOpDone { request_id, error } => {
                     let _ = request_id;
+                    let host_id = self
+                        .state
+                        .sftp_host
+                        .or_else(|| self.state.active_host().map(|host| host.id));
                     if let Some(error) = error {
                         let error = crate::i18n::backend_error(lang, &error);
-                        self.state.log(
+                        log_scoped(
+                            &mut self.state,
+                            host_id,
                             LogLevel::Error,
                             if lang.is_zh() {
                                 format!("SFTP 操作失败：{error}")
@@ -596,6 +635,12 @@ impl TermGateApp {
                     }
                 }
                 Event::SftpDone { transfer_id, error } => {
+                    let host_id = self
+                        .state
+                        .sftp_transfers
+                        .iter()
+                        .find(|transfer| transfer.id == transfer_id)
+                        .map(|transfer| transfer.host_id);
                     let file = self
                         .state
                         .sftp_transfers
@@ -620,7 +665,9 @@ impl TermGateApp {
                     }
                     if let Some(error) = error {
                         let error = crate::i18n::backend_error(lang, &error);
-                        self.state.log(
+                        log_scoped(
+                            &mut self.state,
+                            host_id,
                             LogLevel::Error,
                             if lang.is_zh() {
                                 format!("传输失败 {file}：{error}")
@@ -630,7 +677,9 @@ impl TermGateApp {
                         );
                         self.notify(ctx, error);
                     } else {
-                        self.state.log(
+                        log_scoped(
+                            &mut self.state,
+                            host_id,
                             LogLevel::Info,
                             if lang.is_zh() {
                                 format!("传输完成：{file}")
@@ -677,7 +726,8 @@ impl TermGateApp {
             .find(|host| host.id == host_id)
             .map(|host| host.alias.clone())
             .unwrap_or_default();
-        self.state.log(
+        self.state.log_host(
+            host_id,
             LogLevel::Warn,
             if lang.is_zh() {
                 format!(
@@ -765,7 +815,7 @@ impl TermGateApp {
                     "自动重连失败：没有可用密码",
                     "Auto reconnect failed: no saved password",
                 );
-                self.state.log(LogLevel::Error, message);
+                self.state.log_host(host_id, LogLevel::Error, message);
                 self.notify(ctx, message);
                 continue;
             }
@@ -779,7 +829,8 @@ impl TermGateApp {
             self.set_host_status(host_id, HostStatus::Connecting);
             let lang = self.state.settings.language;
             let alias = host.alias.clone();
-            self.state.log(
+            self.state.log_host(
+                host_id,
                 LogLevel::Info,
                 if lang.is_zh() {
                     format!("正在重连 {alias}（第 {attempts} 次）")
@@ -891,7 +942,8 @@ impl TermGateApp {
                 self.state.sftp_error = None;
                 let lang = self.state.settings.language;
                 let alias = host.alias.clone();
-                self.state.log(
+                self.state.log_host(
+                    host.id,
                     LogLevel::Info,
                     if lang.is_zh() {
                         format!("正在打开 SFTP 会话：{alias}")
@@ -916,7 +968,7 @@ impl TermGateApp {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| remote.clone());
-                let transfer_id = self.state.add_transfer(file);
+                let transfer_id = self.state.add_transfer(file, host.id);
                 self.core.send(Command::SftpUpload {
                     transfer_id,
                     host,
@@ -928,7 +980,7 @@ impl TermGateApp {
                 let Some(host) = self.sftp_host(ctx) else {
                     return;
                 };
-                let transfer_id = self.state.add_transfer(remote.clone());
+                let transfer_id = self.state.add_transfer(remote.clone(), host.id);
                 self.core.send(Command::SftpDownload {
                     transfer_id,
                     host,
@@ -997,7 +1049,8 @@ impl TermGateApp {
         {
             let label = tunnel_label(&tunnel);
             let lang = self.state.settings.language;
-            self.state.log(
+            self.state.log_host(
+                tunnel.host_id,
                 LogLevel::Info,
                 if lang.is_zh() {
                     format!("正在启动隧道：{label}")
@@ -1030,10 +1083,12 @@ impl TermGateApp {
                 );
             } else {
                 let label = tunnel_label(&self.state.tunnels[index]);
+                let host_id = self.state.tunnels[index].host_id;
                 let lang = self.state.settings.language;
                 self.state.tunnels.remove(index);
                 let _ = self.state.save();
-                self.state.log(
+                self.state.log_host(
+                    host_id,
                     LogLevel::Info,
                     if lang.is_zh() {
                         format!("已删除隧道：{label}")
