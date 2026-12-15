@@ -40,6 +40,27 @@ cargo run
 
 主要目标平台是 Windows。界面优先加载微软雅黑（中文）和 Consolas（终端等宽字体）；macOS / Linux 会自动回退到系统字体。
 
+## 打包
+
+项目已配置 `cargo-packager` 和 GitHub Actions（`.github/workflows/release.yml`）。
+
+在对应系统本地打包：
+
+```sh
+cargo install cargo-packager --version 0.11.8 --locked
+
+# Windows（NSIS 安装包，输出到 dist/*.exe）
+cargo packager --release --formats nsis
+
+# macOS（DMG，输出到 dist/*.dmg）
+cargo packager --release --formats dmg
+
+# Linux（deb + AppImage，输出到 dist/*.deb 和 dist/*.AppImage）
+cargo packager --release --formats deb,appimage
+```
+
+推送 `v*` 标签会触发工作流构建三平台安装包并创建 GitHub Release；也可以在 GitHub Actions 页面手动触发 `workflow_dispatch`。当前未配置 Windows/macOS 代码签名，macOS 首次打开可能需要在系统设置中允许。
+
 ## 已实现
 
 - **SSH 连接**：密码、私钥（含口令）、SSH Agent（Windows OpenSSH 命名管道 / Unix `SSH_AUTH_SOCK`）。

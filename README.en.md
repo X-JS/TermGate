@@ -42,6 +42,27 @@ cargo run
 
 The primary target platform is Windows. The UI loads Microsoft YaHei (CJK) and Consolas (terminal monospace) first; macOS / Linux fall back to system fonts automatically.
 
+## Packaging
+
+The project is configured with `cargo-packager` and GitHub Actions (`.github/workflows/release.yml`).
+
+Build locally on the target OS:
+
+```sh
+cargo install cargo-packager --version 0.11.8 --locked
+
+# Windows (NSIS installer, output: dist/*.exe)
+cargo packager --release --formats nsis
+
+# macOS (DMG, output: dist/*.dmg)
+cargo packager --release --formats dmg
+
+# Linux (deb + AppImage, output: dist/*.deb and dist/*.AppImage)
+cargo packager --release --formats deb,appimage
+```
+
+Pushing a `v*` tag triggers the workflow to build installers for all three platforms and create a GitHub Release. The workflow can also be started manually via `workflow_dispatch`. Windows/macOS code signing is not configured yet; macOS users may need to allow the unsigned app in System Settings on first launch.
+
 ## Implemented
 
 - **SSH connections**: password, private key (with passphrase) and SSH agent (Windows OpenSSH named pipe / Unix `SSH_AUTH_SOCK`).
