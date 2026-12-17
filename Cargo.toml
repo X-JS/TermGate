@@ -2,9 +2,12 @@
 members = ["crates/termgate-core", "crates/termgate-gui"]
 resolver = "2"
 
+[workspace.package]
+version = "0.1.3"
+
 [package]
 name = "termgate"
-version = "0.1.3"
+version.workspace = true
 edition = "2024"
 description = "Standalone SSH workspace"
 license = "MIT"
