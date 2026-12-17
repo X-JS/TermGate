@@ -32,7 +32,6 @@ pub struct TermGateApp {
     toast: Option<Toast>,
     update: UpdateUiState,
     update_dialog_open: bool,
-    pending_installer: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,7 +119,6 @@ impl TermGateApp {
             toast: None,
             update: UpdateUiState::Idle,
             update_dialog_open: false,
-            pending_installer: None,
         };
         if let Some(release) = app.state.cached_update_release.clone() {
             app.update = UpdateUiState::Available(release);
@@ -2609,10 +2607,24 @@ impl TermGateApp {
             }
             Some(UpdateDialogAction::InstallAndExit) => {
                 if let UpdateUiState::Downloaded { path } = self.update.clone() {
-                    self.pending_installer = Some(path);
-                    let _ = self.state.save();
-                    self.update_dialog_open = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    match launch_installer_after_exit(&path) {
+                        Ok(()) => {
+                            let _ = self.state.save();
+                            self.update_dialog_open = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(error) => {
+                            self.state.log(
+                                LogLevel::Error,
+                                if lang.is_zh() {
+                                    format!("启动安装程序失败：{error}")
+                                } else {
+                                    format!("Failed to launch installer: {error}")
+                                },
+                            );
+                            self.notify(ctx, error);
+                        }
+                    }
                 }
             }
             Some(UpdateDialogAction::OpenLocation) => {
@@ -2656,26 +2668,58 @@ fn open_update_artifact(path: &Path) {
     }
 }
 
-fn launch_installer_after_exit(path: &Path) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        let escaped = path.display().to_string().replace('\'', "''");
-        let script = format!(
-            "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process -FilePath '{escaped}'",
-            std::process::id()
-        );
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-            .spawn();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        open_update_artifact(path);
-    }
+#[cfg(windows)]
+fn installer_launcher_script(pid: u32, path: &Path) -> String {
+    let installer = path
+        .display()
+        .to_string()
+        .replace('%', "%%")
+        .replace('"', "");
+    format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         set \"TG_PID={pid}\"\r\n\
+         set \"TG_TRIES=0\"\r\n\
+         :wait\r\n\
+         tasklist /FI \"PID eq %TG_PID%\" /NH 2>nul | find \".exe\" >nul\r\n\
+         if errorlevel 1 goto launch\r\n\
+         set /a TG_TRIES+=1\r\n\
+         if %TG_TRIES% GEQ 60 goto launch\r\n\
+         ping -n 2 127.0.0.1 >nul\r\n\
+         goto wait\r\n\
+         :launch\r\n\
+         start \"\" \"{installer}\"\r\n"
+    )
+}
+
+#[cfg(windows)]
+fn launch_installer_after_exit(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let dir = std::env::temp_dir().join("termgate-updates");
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let script_path = dir.join("launch-installer.cmd");
+    std::fs::write(
+        &script_path,
+        installer_launcher_script(std::process::id(), path),
+    )
+    .map_err(|error| error.to_string())?;
+    let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+    std::process::Command::new(cmd)
+        .current_dir(&dir)
+        .args(["/C", "launch-installer.cmd"])
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(windows))]
+fn launch_installer_after_exit(path: &Path) -> Result<(), String> {
+    open_update_artifact(path);
+    Ok(())
 }
 
 fn font_ascent(ui: &egui::Ui, font: &FontId) -> f32 {
@@ -2744,12 +2788,6 @@ impl eframe::App for TermGateApp {
         self.right_panel(ui, &ctx);
         self.central(ui);
         self.dialogs(&ctx);
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(path) = self.pending_installer.take() {
-            launch_installer_after_exit(&path);
-        }
     }
 }
 
