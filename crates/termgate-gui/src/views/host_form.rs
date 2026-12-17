@@ -209,7 +209,7 @@ impl HostForm {
                         ui.label(
                             RichText::new(lang.text("端口", "Port"))
                                 .size(scaled(10.0))
-                                .color(FAINT),
+                                .color(ui_faint()),
                         );
                         ui.add(egui::DragValue::new(&mut self.port).range(1..=65535));
                     });
@@ -323,7 +323,7 @@ impl HostForm {
 
             if let Some(error) = &self.error {
                 ui.add_space(4.0);
-                ui.label(RichText::new(error).size(scaled(11.0)).color(RED));
+                ui.label(RichText::new(error).size(scaled(11.0)).color(ui_red()));
             }
 
             ui.add_space(8.0);
@@ -340,10 +340,10 @@ impl HostForm {
                                 egui::Button::new(
                                     RichText::new(lang.text("连接", "Connect"))
                                         .size(scaled(12.0))
-                                        .color(TEXT),
+                                        .color(ui_text()),
                                 )
-                                .fill(ACCENT_SOFT)
-                                .stroke(egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.55))),
+                                .fill(ui_accent_soft())
+                                .stroke(egui::Stroke::new(1.0, ui_accent().gamma_multiply(0.55))),
                             )
                             .clicked()
                     {
@@ -363,19 +363,19 @@ impl HostForm {
                             egui::Button::new(
                                 RichText::new(save_label)
                                     .size(scaled(12.0))
-                                    .color(TEXT),
+                                    .color(ui_text()),
                             )
                             .fill(if selected_existing {
-                                PANEL_2
+                                ui_panel_2()
                             } else {
-                                ACCENT_SOFT
+                                ui_accent_soft()
                             })
                             .stroke(egui::Stroke::new(
                                 1.0,
                                 if selected_existing {
-                                    BORDER
+                                    ui_border()
                                 } else {
-                                    ACCENT.gamma_multiply(0.55)
+                                    ui_accent().gamma_multiply(0.55)
                                 },
                             )),
                         )
@@ -405,7 +405,7 @@ impl HostForm {
                             "Passwords and keys are never written to logs",
                         ))
                         .size(scaled(9.5))
-                        .color(FAINT),
+                        .color(ui_faint()),
                     );
                 });
             });
@@ -520,7 +520,7 @@ impl Default for HostForm {
 }
 
 fn field_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(scaled(11.0)).color(MUTED));
+    ui.label(RichText::new(text).size(scaled(11.0)).color(ui_muted()));
 }
 
 #[cfg(test)]

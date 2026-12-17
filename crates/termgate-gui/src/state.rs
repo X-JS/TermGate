@@ -36,6 +36,7 @@ impl RightTab {
 #[derive(Clone, Debug)]
 pub struct UiSettings {
     pub language: Language,
+    pub theme: crate::theme::Theme,
     /// Global UI font size. theme::scaled derives all interface sizes from it.
     pub font_size: f32,
     /// SSH terminal cell font size, independent from the UI font size.
@@ -53,6 +54,7 @@ impl Default for UiSettings {
     fn default() -> Self {
         Self {
             language: Language::default(),
+            theme: crate::theme::Theme::default(),
             font_size: 13.0,
             terminal_font_size: 13.0,
             scrollback: 10_000,
@@ -272,6 +274,9 @@ fn settings_from_store(store: Option<&Store>) -> UiSettings {
     if let Some(language) = get("language").and_then(|value| Language::parse(&value)) {
         settings.language = language;
     }
+    if let Some(theme) = get("theme").and_then(|value| crate::theme::Theme::parse(&value)) {
+        settings.theme = theme;
+    }
     if let Some(size) = get("font_size").and_then(|value| value.parse::<f32>().ok()) {
         settings.font_size = size.clamp(10.0, 24.0);
     }
@@ -482,6 +487,9 @@ impl AppState {
             .save_setting("language", self.settings.language.code())
             .map_err(|error| error.to_string())?;
         store
+            .save_setting("theme", self.settings.theme.code())
+            .map_err(|error| error.to_string())?;
+        store
             .save_setting(
                 "auto_reconnect",
                 if self.settings.auto_reconnect {
@@ -652,7 +660,9 @@ impl AppState {
     ) {
         const MAX_LOGS: usize = 500;
         self.logs.push(LogEntry {
-            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            time: chrono::Local::now()
+                .format("[%Y-%m-%d %H:%M:%S]")
+                .to_string(),
             level,
             host_id,
             host_alias,
@@ -1152,10 +1162,10 @@ fn write_secret(
 pub fn status_color(status: HostStatus) -> eframe::egui::Color32 {
     use crate::theme;
     match status {
-        HostStatus::Connected => theme::GREEN,
-        HostStatus::Connecting => theme::ACCENT,
-        HostStatus::Disconnected => theme::FAINT,
-        HostStatus::Error => theme::RED,
+        HostStatus::Connected => theme::ui_green(),
+        HostStatus::Connecting => theme::ui_accent(),
+        HostStatus::Disconnected => theme::ui_faint(),
+        HostStatus::Error => theme::ui_red(),
     }
 }
 

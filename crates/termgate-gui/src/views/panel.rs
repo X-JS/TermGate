@@ -41,15 +41,19 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
             RichText::new(lang.text("会话面板", "Session panel"))
                 .size(scaled(11.0))
                 .strong()
-                .color(MUTED),
+                .color(ui_muted()),
         );
         if let Some(host) = &host {
-            ui.label(RichText::new(&host.alias).size(scaled(10.5)).color(ACCENT));
+            ui.label(
+                RichText::new(&host.alias)
+                    .size(scaled(10.5))
+                    .color(ui_accent()),
+            );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add(
-                    egui::Button::new(RichText::new("»").size(scaled(14.0)).color(FAINT))
+                    egui::Button::new(RichText::new("»").size(scaled(14.0)).color(ui_faint()))
                         .frame(false),
                 )
                 .on_hover_text(lang.text("隐藏会话面板", "Hide session panel"))
@@ -66,10 +70,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
             let selected = state.right_tab == tab;
             let text = RichText::new(tab.label(lang))
                 .size(scaled(11.5))
-                .color(if selected { TEXT } else { FAINT });
+                .color(if selected { ui_text() } else { ui_faint() });
             if ui
                 .add(egui::Button::new(text).frame(false).fill(if selected {
-                    ACCENT_SOFT
+                    ui_accent_soft()
                 } else {
                     egui::Color32::TRANSPARENT
                 }))
@@ -93,9 +97,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
 fn refresh_button(ui: &mut egui::Ui, lang: Language) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::click());
     if response.hovered() {
-        ui.painter().rect_filled(rect, 6.0, PANEL_2);
+        ui.painter().rect_filled(rect, 6.0, ui_panel_2());
     }
-    let color = if response.hovered() { TEXT } else { MUTED };
+    let color = if response.hovered() {
+        ui_text()
+    } else {
+        ui_muted()
+    };
     let stroke = egui::Stroke::new(1.5, color);
     let center = rect.center();
     let radius = 6.0;
@@ -141,7 +149,7 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
             ui.label(
                 RichText::new(lang.text("SFTP 未连接", "SFTP not connected"))
                     .size(scaled(12.0))
-                    .color(MUTED),
+                    .color(ui_muted()),
             );
             ui.add_space(4.0);
             ui.label(
@@ -150,7 +158,7 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                     "SFTP does not connect automatically; click connect to open a file transfer session.",
                 ))
                 .size(scaled(9.5))
-                .color(FAINT),
+                .color(ui_faint()),
             );
             ui.add_space(10.0);
             if ui
@@ -159,9 +167,9 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                     egui::Button::new(
                         RichText::new(lang.text("连接 SFTP", "Connect SFTP"))
                             .size(scaled(11.5))
-                            .color(TEXT),
+                            .color(ui_text()),
                     )
-                    .fill(ACCENT_SOFT),
+                    .fill(ui_accent_soft()),
                 )
                 .clicked()
             {
@@ -262,7 +270,7 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
             .button(
                 RichText::new(lang.text("删除", "Delete"))
                     .size(scaled(10.5))
-                    .color(FAINT),
+                    .color(ui_faint()),
             )
             .clicked()
             && let Some(selected) = state.sftp_selected.clone()
@@ -282,13 +290,13 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                     format!("Delete {name}?")
                 })
                 .size(scaled(10.0))
-                .color(YELLOW),
+                .color(ui_yellow()),
             );
             if ui
                 .button(
                     RichText::new(lang.text("确认", "Confirm"))
                         .size(scaled(10.0))
-                        .color(RED),
+                        .color(ui_red()),
                 )
                 .clicked()
             {
@@ -310,12 +318,12 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
             ui.label(
                 RichText::new(lang.text("读取远端目录…", "Reading remote directory…"))
                     .size(scaled(10.0))
-                    .color(MUTED),
+                    .color(ui_muted()),
             );
         });
     }
     if let Some(error) = &state.sftp_error {
-        ui.label(RichText::new(error).size(scaled(10.0)).color(RED));
+        ui.label(RichText::new(error).size(scaled(10.0)).color(ui_red()));
     }
 
     ui.add_space(4.0);
@@ -326,17 +334,17 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
             ui.label(
                 RichText::new(lang.text("名称", "Name"))
                     .size(scaled(9.5))
-                    .color(FAINT),
+                    .color(ui_faint()),
             );
             ui.label(
                 RichText::new(lang.text("大小", "Size"))
                     .size(scaled(9.5))
-                    .color(FAINT),
+                    .color(ui_faint()),
             );
             ui.label(
                 RichText::new(lang.text("修改时间", "Modified"))
                     .size(scaled(9.5))
-                    .color(FAINT),
+                    .color(ui_faint()),
             );
             ui.end_row();
         });
@@ -356,7 +364,7 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                 ui.label(
                     RichText::new(lang.text("目录为空", "Directory is empty"))
                         .size(scaled(10.5))
-                        .color(FAINT),
+                        .color(ui_faint()),
                 );
             }
             for row in rows {
@@ -378,7 +386,11 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                                             .add(
                                                 egui::Button::new(
                                                     RichText::new(icon).size(scaled(11.0)).color(
-                                                        if expanded { ACCENT } else { MUTED },
+                                                        if expanded {
+                                                            ui_accent()
+                                                        } else {
+                                                            ui_muted()
+                                                        },
                                                     ),
                                                 )
                                                 .frame(false)
@@ -405,12 +417,12 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                                     } else {
                                         ui.add_space(16.0);
                                         ui.label(
-                                            RichText::new("·").size(scaled(11.0)).color(FAINT),
+                                            RichText::new("·").size(scaled(11.0)).color(ui_faint()),
                                         );
                                     }
                                     let label = RichText::new(&entry.name)
                                         .size(scaled(11.0))
-                                        .color(if entry.is_dir { TEXT } else { MUTED });
+                                        .color(if entry.is_dir { ui_text() } else { ui_muted() });
                                     let response = ui.selectable_label(selected, label);
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -418,7 +430,7 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                                             ui.label(
                                                 RichText::new(&entry.mtime)
                                                     .size(scaled(9.5))
-                                                    .color(FAINT),
+                                                    .color(ui_faint()),
                                             );
                                             ui.label(
                                                 RichText::new(if entry.is_dir {
@@ -427,7 +439,7 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                                                     human_size(entry.size)
                                                 })
                                                 .size(scaled(9.5))
-                                                .color(FAINT),
+                                                .color(ui_faint()),
                                             );
                                         },
                                     );
@@ -444,17 +456,17 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                         });
                     }
                     SftpTreeKind::Loading => {
-                        sftp_message_row(ui, depth, lang.text("加载中…", "Loading…"), MUTED);
+                        sftp_message_row(ui, depth, lang.text("加载中…", "Loading…"), ui_muted());
                     }
                     SftpTreeKind::Error(error) => {
-                        sftp_message_row(ui, depth, &error, RED);
+                        sftp_message_row(ui, depth, &error, ui_red());
                     }
                     SftpTreeKind::Empty => {
                         sftp_message_row(
                             ui,
                             depth,
                             lang.text("目录为空", "Directory is empty"),
-                            FAINT,
+                            ui_faint(),
                         );
                     }
                 }
@@ -476,7 +488,7 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                     .rsplit(['/', '\\'])
                     .next()
                     .unwrap_or(&transfer.file);
-                ui.label(RichText::new(name).size(scaled(9.5)).color(MUTED));
+                ui.label(RichText::new(name).size(scaled(9.5)).color(ui_muted()));
                 ui.add(
                     egui::ProgressBar::new(fraction)
                         .desired_width(130.0)
@@ -500,14 +512,14 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                         ui.label(
                             RichText::new(lang.text("完成", "Done"))
                                 .size(scaled(9.5))
-                                .color(GREEN),
+                                .color(ui_green()),
                         );
                     }
                     TransferStatus::Failed => {
                         ui.label(
                             RichText::new(lang.text("失败", "Failed"))
                                 .size(scaled(9.5))
-                                .color(RED),
+                                .color(ui_red()),
                         );
                     }
                 }
@@ -641,7 +653,7 @@ fn tunnels(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action:
                 format!("Local forwards for {}", host.alias)
             })
             .size(scaled(10.5))
-            .color(MUTED),
+            .color(ui_muted()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
@@ -650,7 +662,7 @@ fn tunnels(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action:
                     "Saved across restarts; start manually",
                 ))
                 .size(scaled(9.5))
-                .color(FAINT),
+                .color(ui_faint()),
             );
         });
     });
@@ -669,7 +681,7 @@ fn tunnels(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action:
         ui.label(
             RichText::new(lang.text("还没有隧道定义", "No tunnel definitions yet"))
                 .size(scaled(11.0))
-                .color(FAINT),
+                .color(ui_faint()),
         );
     }
 
@@ -687,7 +699,7 @@ fn tunnels(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action:
             egui::Button::new(
                 RichText::new(lang.text("添加隧道", "Add tunnel")).size(scaled(11.5)),
             )
-            .fill(ACCENT_SOFT),
+            .fill(ui_accent_soft()),
         )
         .clicked()
     {
@@ -741,7 +753,7 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
             } else {
                 format!("Create a local forward for {alias}")
             };
-            ui.label(RichText::new(intro).size(scaled(13.0)).color(MUTED));
+            ui.label(RichText::new(intro).size(scaled(13.0)).color(ui_muted()));
             if editing_running {
                 ui.add_space(4.0);
                 ui.label(
@@ -749,7 +761,7 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
                         lang.text("请先停止隧道再编辑", "Stop the tunnel before editing"),
                     )
                     .size(scaled(10.0))
-                    .color(RED),
+                    .color(ui_red()),
                 );
             }
             ui.add_space(6.0);
@@ -761,7 +773,7 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
                     ui.label(
                         RichText::new(lang.text("隧道名称", "Tunnel name"))
                             .size(scaled(13.0))
-                            .color(MUTED),
+                            .color(ui_muted()),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.name)
@@ -772,14 +784,14 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
                     ui.label(
                         RichText::new(lang.text("本地端口", "Local port"))
                             .size(scaled(13.0))
-                            .color(MUTED),
+                            .color(ui_muted()),
                     );
                     ui.add(egui::DragValue::new(&mut draft.local_port).range(1..=65535));
                     ui.end_row();
                     ui.label(
                         RichText::new(lang.text("远端地址", "Remote host"))
                             .size(scaled(13.0))
-                            .color(MUTED),
+                            .color(ui_muted()),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.remote_host)
@@ -793,7 +805,7 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
                     ui.label(
                         RichText::new(lang.text("远端端口", "Remote port"))
                             .size(scaled(13.0))
-                            .color(MUTED),
+                            .color(ui_muted()),
                     );
                     ui.add(egui::DragValue::new(&mut draft.remote_port).range(1..=65535));
                     ui.end_row();
@@ -809,9 +821,11 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
                     if ui
                         .add_enabled(
                             !editing_running,
-                            egui::Button::new(RichText::new(submit).size(scaled(11.5)).color(TEXT))
-                                .fill(ACCENT_SOFT)
-                                .min_size(vec2(80.0, 28.0)),
+                            egui::Button::new(
+                                RichText::new(submit).size(scaled(11.5)).color(ui_text()),
+                            )
+                            .fill(ui_accent_soft())
+                            .min_size(vec2(80.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -927,10 +941,10 @@ fn tunnel_row(
     action: &mut Action,
 ) {
     let color = match tunnel.status {
-        TunnelStatus::Forwarding => GREEN,
-        TunnelStatus::Stopped => FAINT,
-        TunnelStatus::Disconnected => YELLOW,
-        TunnelStatus::Failed => RED,
+        TunnelStatus::Forwarding => ui_green(),
+        TunnelStatus::Stopped => ui_faint(),
+        TunnelStatus::Disconnected => ui_yellow(),
+        TunnelStatus::Failed => ui_red(),
     };
     let endpoint = format!(
         "{} → {}:{}",
@@ -939,18 +953,18 @@ fn tunnel_row(
     ui.horizontal(|ui| {
         ui.label(RichText::new("●").size(scaled(8.0)).color(color));
         if tunnel.name.trim().is_empty() {
-            ui.label(RichText::new(endpoint).size(scaled(10.5)).color(TEXT));
+            ui.label(RichText::new(endpoint).size(scaled(10.5)).color(ui_text()));
         } else {
             ui.label(
                 RichText::new(tunnel.name.trim())
                     .size(scaled(10.5))
                     .strong()
-                    .color(TEXT),
+                    .color(ui_text()),
             );
             ui.label(
                 RichText::new(format!("·  {endpoint}"))
                     .size(scaled(9.5))
-                    .color(MUTED),
+                    .color(ui_muted()),
             );
         }
     });
@@ -966,9 +980,9 @@ fn tunnel_row(
                 [72.0, 24.0],
                 egui::Button::new(RichText::new(toggle).size(scaled(10.5))).fill(
                     if tunnel.status == TunnelStatus::Forwarding {
-                        PANEL_2
+                        ui_panel_2()
                     } else {
-                        ACCENT_SOFT
+                        ui_accent_soft()
                     },
                 ),
             )
@@ -1002,7 +1016,7 @@ fn tunnel_row(
             egui::Button::new(
                 RichText::new(lang.text("删除", "Delete"))
                     .size(scaled(10.0))
-                    .color(FAINT),
+                    .color(ui_faint()),
             )
             .min_size(vec2(scaled(56.0), scaled(24.0))),
         );
@@ -1031,7 +1045,7 @@ fn logs(ui: &mut egui::Ui, state: &mut AppState) {
         ui.label(
             RichText::new(lang.text("当前会话日志", "Session log"))
                 .size(scaled(10.5))
-                .color(MUTED),
+                .color(ui_muted()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if has_active_host
@@ -1063,7 +1077,7 @@ pub fn all_logs(ui: &mut egui::Ui, state: &mut AppState) {
         ui.label(
             RichText::new(lang.text("全部日志", "All logs"))
                 .size(scaled(10.5))
-                .color(MUTED),
+                .color(ui_muted()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -1091,7 +1105,7 @@ fn log_entries(ui: &mut egui::Ui, lang: Language, entries: &[&LogEntry]) {
                 ui.label(
                     RichText::new(lang.text("暂无日志", "No logs yet"))
                         .size(scaled(10.5))
-                        .color(FAINT),
+                        .color(ui_faint()),
                 );
             }
             for entry in entries {
@@ -1110,7 +1124,7 @@ fn log_layout_job(entry: &LogEntry) -> egui::text::LayoutJob {
         0.0,
         egui::text::TextFormat {
             font_id: font_id.clone(),
-            color: FAINT,
+            color: ui_faint(),
             ..Default::default()
         },
     );
@@ -1124,15 +1138,15 @@ fn log_layout_job(entry: &LogEntry) -> egui::text::LayoutJob {
             scaled(5.0),
             egui::text::TextFormat {
                 font_id: font_id.clone(),
-                color: ACCENT,
+                color: ui_accent(),
                 ..Default::default()
             },
         );
     }
     let color = match entry.level {
-        LogLevel::Info => MUTED,
-        LogLevel::Warn => YELLOW,
-        LogLevel::Error => RED,
+        LogLevel::Info => ui_muted(),
+        LogLevel::Warn => ui_yellow(),
+        LogLevel::Error => ui_red(),
     };
     job.append(
         &format!(" {}", entry.message),
@@ -1180,7 +1194,7 @@ fn info(ui: &mut egui::Ui, host: Option<&Host>, lang: Language) {
                 ui.label(
                     RichText::new(lang.text("状态", "Status"))
                         .size(scaled(10.0))
-                        .color(FAINT),
+                        .color(ui_faint()),
                 );
                 ui.label(
                     RichText::new(host_status_label(lang, host.status))
@@ -1193,15 +1207,15 @@ fn info(ui: &mut egui::Ui, host: Option<&Host>, lang: Language) {
 }
 
 fn info_row(ui: &mut egui::Ui, key: &str, value: &str) {
-    ui.label(RichText::new(key).size(scaled(10.0)).color(FAINT));
-    ui.label(RichText::new(value).size(scaled(10.5)).color(TEXT));
+    ui.label(RichText::new(key).size(scaled(10.0)).color(ui_faint()));
+    ui.label(RichText::new(value).size(scaled(10.5)).color(ui_text()));
     ui.end_row();
 }
 
 fn empty(ui: &mut egui::Ui, text: &str) {
     ui.add_space(24.0);
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new(text).size(scaled(11.0)).color(FAINT));
+        ui.label(RichText::new(text).size(scaled(11.0)).color(ui_faint()));
     });
 }
 
@@ -1228,7 +1242,7 @@ mod tests {
 
     fn entry(host_alias: Option<&str>) -> LogEntry {
         LogEntry {
-            time: "14:40:27".into(),
+            time: "2026-12-17 14:40:27".into(),
             level: LogLevel::Info,
             host_id: host_alias.map(|_| 1),
             host_alias: host_alias.map(str::to_owned),
@@ -1239,14 +1253,14 @@ mod tests {
     #[test]
     fn log_layout_job_renders_host_tag_in_single_job() {
         let job = log_layout_job(&entry(Some("web-01")));
-        assert_eq!(job.text, "14:40:27 [web-01] Connected");
+        assert_eq!(job.text, "2026-12-17 14:40:27 [web-01] Connected");
         assert_eq!(job.sections.len(), 3);
     }
 
     #[test]
     fn log_layout_job_omits_missing_host_tag() {
         let job = log_layout_job(&entry(None));
-        assert_eq!(job.text, "14:40:27 Connected");
+        assert_eq!(job.text, "2026-12-17 14:40:27 Connected");
         assert_eq!(job.sections.len(), 2);
     }
 
@@ -1273,7 +1287,7 @@ mod tests {
                     .width()
             })
         };
-        assert!((width("14:40:27") - width("14:43:38")).abs() < 0.01);
+        assert!((width("2026-12-17 14:40:27") - width("2026-12-17 14:43:38")).abs() < 0.01);
     }
 
     fn sftp_entry(path: &str, is_dir: bool) -> RemoteEntry {

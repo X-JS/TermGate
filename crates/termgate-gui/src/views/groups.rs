@@ -79,7 +79,7 @@ pub fn show(
                     "Groups only affect the host list; only empty groups can be deleted.",
                 ))
                 .size(scaled(9.5))
-                .color(FAINT),
+                .color(ui_faint()),
             );
             ui.add_space(8.0);
 
@@ -95,9 +95,9 @@ pub fn show(
                         egui::Button::new(
                             RichText::new(lang.text("新建", "Create"))
                                 .size(scaled(11.5))
-                                .color(TEXT),
+                                .color(ui_text()),
                         )
-                        .fill(ACCENT_SOFT),
+                        .fill(ui_accent_soft()),
                     )
                     .clicked()
                 {
@@ -122,7 +122,7 @@ pub fn show(
 
             if let Some(error) = &manager.error {
                 ui.add_space(4.0);
-                ui.label(RichText::new(error).size(scaled(10.0)).color(RED));
+                ui.label(RichText::new(error).size(scaled(10.0)).color(ui_red()));
             }
             ui.add_space(6.0);
             ui.separator();
@@ -142,13 +142,13 @@ pub fn show(
                                 format!("Delete group \"{display}\"?")
                             })
                             .size(scaled(10.5))
-                            .color(YELLOW),
+                            .color(ui_yellow()),
                         );
                         if ui
                             .button(
                                 RichText::new(lang.text("确认", "Confirm"))
                                     .size(scaled(10.5))
-                                    .color(RED),
+                                    .color(ui_red()),
                             )
                             .clicked()
                         {
@@ -164,7 +164,7 @@ pub fn show(
                         ui.label(
                             RichText::new(format!("{}.  {display}", index + 1))
                                 .size(scaled(11.5))
-                                .color(TEXT),
+                                .color(ui_text()),
                         );
                         ui.label(
                             RichText::new(if lang.is_zh() {
@@ -173,7 +173,7 @@ pub fn show(
                                 format!("{count} hosts")
                             })
                             .size(scaled(9.5))
-                            .color(FAINT),
+                            .color(ui_faint()),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -181,7 +181,7 @@ pub fn show(
                                     egui::Button::new(
                                         RichText::new(lang.text("删除", "Delete"))
                                             .size(scaled(9.5))
-                                            .color(FAINT),
+                                            .color(ui_faint()),
                                     )
                                     .frame(false),
                                 )
@@ -257,7 +257,7 @@ pub fn show(
                         ui.label(
                             RichText::new(lang.text("分组名", "Group name"))
                                 .size(scaled(11.0))
-                                .color(MUTED),
+                                .color(ui_muted()),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut manager.edit_name).desired_width(210.0),
@@ -267,7 +267,7 @@ pub fn show(
                         ui.label(
                             RichText::new(lang.text("排序", "Order"))
                                 .size(scaled(11.0))
-                                .color(MUTED),
+                                .color(ui_muted()),
                         );
                         ui.horizontal(|ui| {
                             ui.add(
@@ -279,7 +279,7 @@ pub fn show(
                                     lang.text("数字越小越靠前", "Lower numbers appear first"),
                                 )
                                 .size(scaled(9.5))
-                                .color(FAINT),
+                                .color(ui_faint()),
                             );
                         });
                         ui.end_row();
@@ -287,7 +287,7 @@ pub fn show(
 
                 if let Some(error) = &manager.error {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(error).size(scaled(10.0)).color(RED));
+                    ui.label(RichText::new(error).size(scaled(10.0)).color(ui_red()));
                 }
 
                 ui.add_space(8.0);
@@ -299,9 +299,9 @@ pub fn show(
                                 egui::Button::new(
                                     RichText::new(lang.text("保存", "Save"))
                                         .size(scaled(11.5))
-                                        .color(TEXT),
+                                        .color(ui_text()),
                                 )
-                                .fill(ACCENT_SOFT),
+                                .fill(ui_accent_soft()),
                             )
                             .clicked()
                         {

@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "termgate"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Standalone SSH workspace"
 license = "MIT"
