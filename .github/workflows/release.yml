@@ -54,6 +54,20 @@ jobs:
       - name: Test
         run: cargo test -p termgate-gui
 
+      # cargo-packager 0.11.8 downloads AppRun-x86_64 with mode 0744, which
+      # newer appimagetool checks reject ("not executable for all users").
+      # Pre-seed the tool cache with a world-executable launcher; packager
+      # keeps the existing file and skips its own download.
+      - name: Prepare AppImage launcher
+        if: runner.os == 'Linux'
+        run: |
+          tools="${XDG_CACHE_HOME:-$HOME/.cache}/cargo-packager/AppImage"
+          mkdir -p "$tools"
+          curl -fsSL --retry 5 --retry-delay 3 \
+            -o "$tools/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 0755 "$tools/AppRun-x86_64"
+
       - name: Build packages
         run: cargo packager --release --formats ${{ matrix.formats }}
 
