@@ -86,7 +86,7 @@ cargo packager --release --formats deb,appimage
 - **隧道持久化**：定义保存到 SQLite；隧道始终手动启动，不会在应用启动时自动建立。
 - **凭据保存**：密码和私钥口令用 AES-256-GCM 加密后存入 SQLite；主密钥保存在系统钥匙串（Windows Credential Manager / macOS Keychain / Secret Service），重连无需再次输入。新建标签对话框中的一次性连接密码/口令仅本次会话使用，不会写库。
 - **主机/隧道持久化**：SQLite（`%APPDATA%\TermGate\data\termgate.db`，Windows）；旧 `state.json` 首次启动时自动迁移。
-- 新建主机表单、设置弹窗、三栏界面、深色主题、`Ctrl+N` 新建主机、`Ctrl+G` 分组管理。
+- 新建主机表单、设置弹窗、三栏界面、深色/浅色主题切换、`Ctrl+N` 新建主机、`Ctrl+G` 分组管理。
 
 ## 本地联调
 

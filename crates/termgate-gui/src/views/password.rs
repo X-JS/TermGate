@@ -42,7 +42,7 @@ impl PasswordPrompt {
                         format!("No saved password for {}", self.alias)
                     })
                         .size(scaled(11.5))
-                        .color(MUTED),
+                        .color(ui_muted()),
                 );
                 ui.label(
                     RichText::new(lang.text(
@@ -50,7 +50,7 @@ impl PasswordPrompt {
                         "Saved encrypted with the OS keychain after a successful connection. Never written to logs.",
                     ))
                         .size(scaled(9.5))
-                        .color(FAINT),
+                        .color(ui_faint()),
                 );
                 ui.add_space(6.0);
                 let response = ui.add(
@@ -72,9 +72,9 @@ impl PasswordPrompt {
                                 egui::Button::new(
                                     RichText::new(lang.text("连接", "Connect"))
                                         .size(scaled(11.5))
-                                        .color(TEXT),
+                                        .color(ui_text()),
                                 )
-                                    .fill(ACCENT_SOFT),
+                                    .fill(ui_accent_soft()),
                             )
                             .clicked()
                         {

@@ -42,7 +42,7 @@ pub fn show(
                             ui.label(
                                 RichText::new(lang.text("语言", "Language"))
                                     .size(scaled(11.0))
-                                    .color(MUTED),
+                                    .color(ui_muted()),
                             );
                             egui::ComboBox::from_id_salt("language-select")
                                 .selected_text(settings.language.native_name())
@@ -60,7 +60,7 @@ pub fn show(
                             ui.label(
                                 RichText::new(lang.text("版本", "Version"))
                                     .size(scaled(11.0))
-                                    .color(MUTED),
+                                    .color(ui_muted()),
                             );
                             ui.label(
                                 RichText::new(format!(
@@ -68,14 +68,14 @@ pub fn show(
                                     env!("CARGO_PKG_VERSION")
                                 ))
                                 .size(scaled(11.0))
-                                .color(FAINT),
+                                .color(ui_faint()),
                             );
                             ui.end_row();
 
                             ui.label(
                                 RichText::new(lang.text("更新", "Updates"))
                                     .size(scaled(11.0))
-                                    .color(MUTED),
+                                    .color(ui_muted()),
                             );
                             ui.checkbox(
                                 &mut settings.check_updates,
@@ -110,7 +110,7 @@ pub fn show(
                                         "Auto check at most once per 24h",
                                     ))
                                     .size(scaled(9.5))
-                                    .color(FAINT),
+                                    .color(ui_faint()),
                                 );
                             });
                             ui.end_row();
@@ -128,7 +128,7 @@ pub fn show(
                             ui.label(
                                 RichText::new(lang.text("界面字号", "Interface font size"))
                                     .size(scaled(11.0))
-                                    .color(MUTED),
+                                    .color(ui_muted()),
                             );
                             ui.add(
                                 egui::Slider::new(&mut settings.font_size, 10.0..=24.0)
@@ -138,7 +138,7 @@ pub fn show(
                             ui.label(
                                 RichText::new(lang.text("终端字号", "Terminal font size"))
                                     .size(scaled(11.0))
-                                    .color(MUTED),
+                                    .color(ui_muted()),
                             );
                             ui.add(
                                 egui::Slider::new(&mut settings.terminal_font_size, 9.0..=28.0)
@@ -148,7 +148,7 @@ pub fn show(
                             ui.label(
                                 RichText::new(lang.text("滚动缓冲", "Scrollback"))
                                     .size(scaled(11.0))
-                                    .color(MUTED),
+                                    .color(ui_muted()),
                             );
                             ui.add(
                                 egui::DragValue::new(&mut settings.scrollback)
@@ -159,16 +159,19 @@ pub fn show(
                             ui.label(
                                 RichText::new(lang.text("主题", "Theme"))
                                     .size(scaled(11.0))
-                                    .color(MUTED),
+                                    .color(ui_muted()),
                             );
-                            ui.label(
-                                RichText::new(lang.text(
-                                    "深色（浅色主题在 v1.1）",
-                                    "Dark (light theme in v1.1)",
-                                ))
-                                .size(scaled(11.0))
-                                .color(FAINT),
-                            );
+                            egui::ComboBox::from_id_salt("theme-select")
+                                .selected_text(settings.theme.label(lang))
+                                .show_ui(ui, |ui| {
+                                    for theme in Theme::ALL {
+                                        ui.selectable_value(
+                                            &mut settings.theme,
+                                            theme,
+                                            theme.label(lang),
+                                        );
+                                    }
+                                });
                             ui.end_row();
                         });
                 });
@@ -186,7 +189,7 @@ pub fn show(
                         ui.label(
                             RichText::new(lang.text("连接超时", "Connect timeout"))
                                 .size(scaled(11.0))
-                                .color(MUTED),
+                                .color(ui_muted()),
                         );
                         ui.add(
                             egui::DragValue::new(&mut settings.connect_timeout)
@@ -195,7 +198,7 @@ pub fn show(
                         );
                         ui.end_row();
                         ui.label(
-                            RichText::new("Keepalive").size(scaled(11.0)).color(MUTED),
+                            RichText::new("Keepalive").size(scaled(11.0)).color(ui_muted()),
                         );
                         ui.add(
                             egui::DragValue::new(&mut settings.keepalive)
@@ -206,7 +209,7 @@ pub fn show(
                         ui.label(
                             RichText::new(lang.text("自动重连", "Auto reconnect"))
                                 .size(scaled(11.0))
-                                .color(MUTED),
+                                .color(ui_muted()),
                         );
                         ui.checkbox(
                             &mut settings.auto_reconnect,
@@ -230,7 +233,7 @@ pub fn show(
                 ui.label(
                     RichText::new(lang.text("默认下载目录", "Default download directory"))
                         .size(scaled(11.0))
-                        .color(MUTED),
+                        .color(ui_muted()),
                 );
                 ui.horizontal(|ui| {
                     ui.add(
@@ -267,7 +270,7 @@ pub fn show(
                         "Off by default; when enabled, remote programs can read or overwrite the local clipboard",
                     ))
                     .size(scaled(9.5))
-                    .color(FAINT),
+                    .color(ui_faint()),
                 );
             });
 
@@ -280,9 +283,9 @@ pub fn show(
                         .add_sized(
                             [86.0, 30.0],
                             egui::Button::new(
-                                RichText::new(lang.text("完成", "Done")).size(scaled(12.0)).color(TEXT),
+                                RichText::new(lang.text("完成", "Done")).size(scaled(12.0)).color(ui_text()),
                             )
-                            .fill(ACCENT_SOFT),
+                            .fill(ui_accent_soft()),
                         )
                         .clicked()
                     {

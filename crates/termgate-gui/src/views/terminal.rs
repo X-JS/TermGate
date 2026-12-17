@@ -33,7 +33,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
             let active = state.active_tab == Some(tab.id);
             let frame = Frame::default()
                 .fill(if active {
-                    PANEL_2
+                    ui_panel_2()
                 } else {
                     Color32::TRANSPARENT
                 })
@@ -48,14 +48,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
                     );
                     let label = RichText::new(&tab.title)
                         .size(scaled(12.0))
-                        .color(if active { TEXT } else { MUTED });
+                        .color(if active { ui_text() } else { ui_muted() });
                     if ui.add(egui::Button::new(label).frame(false)).clicked() {
                         state.activate_tab(tab.id);
                     }
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("×").size(scaled(12.0)).color(FAINT))
-                                .frame(false),
+                            egui::Button::new(
+                                RichText::new("×").size(scaled(12.0)).color(ui_faint()),
+                            )
+                            .frame(false),
                         )
                         .clicked()
                     {
@@ -67,7 +69,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
                 ui.painter().rect_stroke(
                     inner.response.rect,
                     7.0,
-                    Stroke::new(1.0, ACCENT.gamma_multiply(0.35)),
+                    Stroke::new(1.0, ui_accent().gamma_multiply(0.35)),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -76,7 +78,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
 
         if ui
             .add(
-                egui::Button::new(RichText::new("＋").size(scaled(14.0)).color(MUTED)).frame(false),
+                egui::Button::new(RichText::new("＋").size(scaled(14.0)).color(ui_muted()))
+                    .frame(false),
             )
             .on_hover_text(lang.text("新建标签", "New tab"))
             .clicked()
@@ -120,13 +123,13 @@ fn terminal_for(
         ui.label(
             RichText::new(host.endpoint())
                 .size(scaled(10.5))
-                .color(FAINT),
+                .color(ui_faint()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("{} × {}", buffer.cols, buffer.rows))
                     .size(scaled(10.0))
-                    .color(FAINT),
+                    .color(ui_faint()),
             );
             ui.label(
                 RichText::new(lang.text(
@@ -134,7 +137,7 @@ fn terminal_for(
                     "Ctrl+V paste · Ctrl+C interrupt",
                 ))
                 .size(scaled(9.5))
-                .color(FAINT),
+                .color(ui_faint()),
             );
         });
     });
@@ -158,11 +161,11 @@ fn terminal_for(
     let size = vec2(ui.available_width(), ui.available_height().max(180.0));
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 10.0, TERM_BG);
+    painter.rect_filled(rect, 10.0, ui_term_bg());
     painter.rect_stroke(
         rect,
         10.0,
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, ui_border()),
         egui::StrokeKind::Inside,
     );
 
@@ -209,8 +212,8 @@ fn terminal_for(
             let Some(cell) = screen.cell(row, col) else {
                 continue;
             };
-            let fg = map_color(cell.fgcolor(), TERM_TEXT);
-            let bg = map_color(cell.bgcolor(), TERM_BG);
+            let fg = map_color(cell.fgcolor(), ui_term_text());
+            let bg = map_color(cell.bgcolor(), ui_term_bg());
             let cell_rect = Rect::from_min_size(
                 pos2(
                     inner.left() + col as f32 * cell_w,
@@ -218,7 +221,7 @@ fn terminal_for(
                 ),
                 vec2(cell_w, cell_h),
             );
-            if bg != TERM_BG {
+            if bg != ui_term_bg() {
                 painter.rect_filled(cell_rect, 0.0, bg);
             }
             let contents = cell.contents();
@@ -246,7 +249,7 @@ fn terminal_for(
             inner.top() + (cursor_row as f32 + 0.5) * cell_h,
         );
         let cursor = Rect::from_center_size(center, vec2(cell_w, row_h.min(cell_h - 2.0).max(1.0)));
-        painter.rect_filled(cursor, 1.0, ACCENT.gamma_multiply(0.8));
+        painter.rect_filled(cursor, 1.0, ui_accent().gamma_multiply(0.8));
     }
 
     painter.text(
@@ -254,7 +257,7 @@ fn terminal_for(
         Align2::RIGHT_BOTTOM,
         "UTF-8 · xterm-256color",
         FontId::monospace(scaled(9.0)),
-        FAINT,
+        ui_faint(),
     );
 
     if response.hovered() {
@@ -355,6 +358,14 @@ fn ctrl_byte(key: egui::Key) -> Option<u8> {
 }
 
 fn map_color(color: vt100::Color, default: Color32) -> Color32 {
+    if crate::theme::is_light() {
+        match color {
+            // ANSI white/bright-white are unreadable on a light background.
+            vt100::Color::Idx(7) => return Color32::from_rgb(110, 118, 129),
+            vt100::Color::Idx(15) => return Color32::from_rgb(45, 55, 65),
+            _ => {}
+        }
+    }
     match color {
         vt100::Color::Default => default,
         vt100::Color::Idx(index) => match index {
@@ -388,11 +399,11 @@ fn empty_state(ui: &mut egui::Ui, lang: crate::i18n::Language) {
     let size = vec2(ui.available_width(), ui.available_height().max(240.0));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 10.0, TERM_BG);
+    painter.rect_filled(rect, 10.0, ui_term_bg());
     painter.rect_stroke(
         rect,
         10.0,
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, ui_border()),
         egui::StrokeKind::Inside,
     );
 
@@ -401,7 +412,7 @@ fn empty_state(ui: &mut egui::Ui, lang: crate::i18n::Language) {
         Align2::CENTER_CENTER,
         "TermGate",
         FontId::proportional(scaled(34.0)),
-        TEXT,
+        ui_text(),
     );
     painter.text(
         rect.center() + vec2(0.0, 14.0),
@@ -411,7 +422,7 @@ fn empty_state(ui: &mut egui::Ui, lang: crate::i18n::Language) {
             "Double-click a host on the left to start a session",
         ),
         FontId::proportional(scaled(13.0)),
-        MUTED,
+        ui_muted(),
     );
     painter.text(
         rect.center() + vec2(0.0, 40.0),
@@ -421,7 +432,7 @@ fn empty_state(ui: &mut egui::Ui, lang: crate::i18n::Language) {
             "Click a host for the session panel   ·   Ctrl+N new host",
         ),
         FontId::proportional(scaled(10.5)),
-        FAINT,
+        ui_faint(),
     );
 }
 

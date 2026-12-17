@@ -28,12 +28,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
             RichText::new(lang.text("主机", "Hosts"))
                 .size(scaled(12.0))
                 .strong()
-                .color(MUTED),
+                .color(ui_muted()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add(
-                    egui::Button::new(RichText::new("«").size(scaled(14.0)).color(FAINT))
+                    egui::Button::new(RichText::new("«").size(scaled(14.0)).color(ui_faint()))
                         .frame(false),
                 )
                 .on_hover_text(lang.text("隐藏主机面板", "Hide host panel"))
@@ -44,7 +44,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
             ui.label(
                 RichText::new(format!("{}", state.hosts.len()))
                     .size(scaled(10.0))
-                    .color(FAINT),
+                    .color(ui_faint()),
             );
         });
     });
@@ -64,10 +64,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
             egui::Button::new(
                 RichText::new(lang.text("＋  新建主机", "＋  New host"))
                     .size(scaled(12.5))
-                    .color(TEXT),
+                    .color(ui_text()),
             )
-            .fill(ACCENT_SOFT)
-            .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.45))),
+            .fill(ui_accent_soft())
+            .stroke(Stroke::new(1.0, ui_accent().gamma_multiply(0.45))),
         )
         .clicked()
     {
@@ -113,7 +113,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
                     ui.label(
                         RichText::new(lang.text("没有匹配的主机", "No matching hosts"))
                             .size(scaled(12.0))
-                            .color(FAINT),
+                            .color(ui_faint()),
                     );
                 });
                 return;
@@ -127,7 +127,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
                         indices.len()
                     ))
                     .size(scaled(10.5))
-                    .color(FAINT),
+                    .color(ui_faint()),
                 )
                 .id_salt(format!("host-group-{group}"))
                 .default_open(true)
@@ -181,9 +181,9 @@ fn host_row(ui: &mut egui::Ui, host: &Host, active: bool, lang: Language, action
     let painter = ui.painter();
 
     let bg = if active {
-        ACCENT_SOFT
+        ui_accent_soft()
     } else if response.hovered() {
-        HOVER
+        ui_hover()
     } else {
         Color32::TRANSPARENT
     };
@@ -192,7 +192,7 @@ fn host_row(ui: &mut egui::Ui, host: &Host, active: bool, lang: Language, action
         painter.rect_filled(
             Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
             1.5,
-            ACCENT,
+            ui_accent(),
         );
     }
 
@@ -211,7 +211,7 @@ fn host_row(ui: &mut egui::Ui, host: &Host, active: bool, lang: Language, action
         Align2::LEFT_TOP,
         host.endpoint(),
         FontId::monospace(scaled(10.5)),
-        MUTED,
+        ui_muted(),
     );
 
     if let Some(tag) = host.tags.first() {
@@ -220,7 +220,7 @@ fn host_row(ui: &mut egui::Ui, host: &Host, active: bool, lang: Language, action
             Align2::RIGHT_TOP,
             tag,
             FontId::proportional(scaled(9.5)),
-            FAINT,
+            ui_faint(),
         );
     }
 
@@ -241,7 +241,7 @@ fn host_row(ui: &mut egui::Ui, host: &Host, active: bool, lang: Language, action
         }
         ui.separator();
         if ui
-            .button(RichText::new(lang.text("删除", "Delete")).color(RED))
+            .button(RichText::new(lang.text("删除", "Delete")).color(ui_red()))
             .clicked()
         {
             action.delete_host = Some(host.id);
@@ -258,7 +258,7 @@ fn host_row(ui: &mut egui::Ui, host: &Host, active: bool, lang: Language, action
 }
 
 fn text_color(active: bool) -> Color32 {
-    if active { ACCENT } else { TEXT }
+    if active { ui_accent() } else { ui_text() }
 }
 
 #[cfg(test)]

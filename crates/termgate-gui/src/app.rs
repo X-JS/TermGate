@@ -139,6 +139,7 @@ impl TermGateApp {
             };
         }
         crate::theme::apply_font_size(ctx, app.state.settings.font_size);
+        crate::theme::apply_theme(ctx, app.state.settings.theme);
         let lang = app.state.settings.language;
         if let Some(error) = app.state.vault_error.clone() {
             if lang.is_zh() {
@@ -353,7 +354,7 @@ impl TermGateApp {
                         format!("Close tab {alias}?")
                     })
                     .size(scaled(12.5))
-                    .color(TEXT),
+                    .color(ui_text()),
                 );
                 ui.label(
                     RichText::new(lang.text(
@@ -361,7 +362,7 @@ impl TermGateApp {
                         "Closing this tab will disconnect the SSH connection.",
                     ))
                     .size(scaled(10.0))
-                    .color(MUTED),
+                    .color(ui_muted()),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -372,9 +373,9 @@ impl TermGateApp {
                                 egui::Button::new(
                                     RichText::new(lang.text("关闭并断开", "Close & disconnect"))
                                         .size(scaled(11.0))
-                                        .color(TEXT),
+                                        .color(ui_text()),
                                 )
-                                .fill(RED.gamma_multiply(0.75)),
+                                .fill(ui_red().gamma_multiply(0.75)),
                             )
                             .clicked()
                         {
@@ -513,7 +514,7 @@ impl TermGateApp {
                         format!("Delete host {alias}?")
                     })
                     .size(scaled(12.5))
-                    .color(TEXT),
+                    .color(ui_text()),
                 );
                 let (description, color) = if running_tunnels > 0 {
                     (
@@ -526,7 +527,7 @@ impl TermGateApp {
                                 "This host has {running_tunnels} running tunnel(s). Confirming will stop them first and then delete them with the host."
                             )
                         },
-                        YELLOW,
+                        ui_yellow(),
                     )
                 } else {
                     (
@@ -535,7 +536,7 @@ impl TermGateApp {
                             "Its terminal tabs and tunnels will be closed, and the host will be removed from SQLite.",
                         )
                         .to_owned(),
-                        MUTED,
+                        ui_muted(),
                     )
                 };
                 ui.label(
@@ -552,9 +553,9 @@ impl TermGateApp {
                                 egui::Button::new(
                                     RichText::new(lang.text("删除", "Delete"))
                                         .size(scaled(11.5))
-                                        .color(TEXT),
+                                        .color(ui_text()),
                                 )
-                                .fill(RED.gamma_multiply(0.75)),
+                                .fill(ui_red().gamma_multiply(0.75)),
                             )
                             .clicked()
                         {
@@ -1760,12 +1761,12 @@ impl TermGateApp {
             .exact_size(scaled(60.0))
             .frame(
                 Frame::default()
-                    .fill(PANEL)
+                    .fill(ui_panel())
                     .inner_margin(Margin::symmetric(scaled(16.0) as i8, scaled(10.0) as i8)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("◆").size(scaled(18.0)).color(ACCENT));
+                    ui.label(RichText::new("◆").size(scaled(18.0)).color(ui_accent()));
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
                         let title_font = FontId::proportional(scaled(16.5));
@@ -1775,7 +1776,7 @@ impl TermGateApp {
                                 RichText::new("TermGate")
                                     .font(title_font)
                                     .strong()
-                                    .color(TEXT),
+                                    .color(ui_text()),
                             );
                             ui.add_space(18.0);
                             ui.separator();
@@ -1789,14 +1790,16 @@ impl TermGateApp {
                                     &alias_font,
                                     RichText::new(&host.alias)
                                         .font(alias_font.clone())
-                                        .color(TEXT),
+                                        .color(ui_text()),
                                 );
                                 let chevron_font = FontId::proportional(scaled(12.0));
                                 baseline_label(
                                     ui,
                                     title_ascent,
                                     &chevron_font,
-                                    RichText::new("›").font(chevron_font.clone()).color(FAINT),
+                                    RichText::new("›")
+                                        .font(chevron_font.clone())
+                                        .color(ui_faint()),
                                 );
                                 let endpoint_font = FontId::monospace(scaled(10.5));
                                 baseline_label(
@@ -1805,7 +1808,7 @@ impl TermGateApp {
                                     &endpoint_font,
                                     RichText::new(host.endpoint())
                                         .font(endpoint_font.clone())
-                                        .color(MUTED),
+                                        .color(ui_muted()),
                                 );
                                 let status_font = FontId::proportional(scaled(10.0));
                                 baseline_label(
@@ -1824,14 +1827,14 @@ impl TermGateApp {
                                     &font,
                                     RichText::new(lang.text("未选择会话", "No session selected"))
                                         .font(font.clone())
-                                        .color(FAINT),
+                                        .color(ui_faint()),
                                 );
                             }
                         });
                         ui.label(
                             RichText::new("SSH WORKSPACE")
                                 .size(scaled(8.5))
-                                .color(FAINT)
+                                .color(ui_faint())
                                 .extra_letter_spacing(1.4),
                         );
                     });
@@ -1867,7 +1870,7 @@ impl TermGateApp {
                         let logs_text = RichText::new(lang.text("日志", "Logs")).size(scaled(11.5));
                         let mut logs_button = egui::Button::new(logs_text);
                         if logs_open {
-                            logs_button = logs_button.fill(ACCENT_SOFT);
+                            logs_button = logs_button.fill(ui_accent_soft());
                         }
                         if ui
                             .add_sized([scaled(64.0), scaled(30.0)], logs_button)
@@ -1885,10 +1888,10 @@ impl TermGateApp {
                                 .add_sized(
                                     [scaled(96.0), scaled(30.0)],
                                     egui::Button::new(
-                                        RichText::new(label).size(scaled(11.0)).color(TEXT),
+                                        RichText::new(label).size(scaled(11.0)).color(ui_text()),
                                     )
-                                    .fill(ACCENT_SOFT)
-                                    .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.5))),
+                                    .fill(ui_accent_soft())
+                                    .stroke(Stroke::new(1.0, ui_accent().gamma_multiply(0.5))),
                                 )
                                 .on_hover_text(lang.text(
                                     "发现新版本，点击查看更新",
@@ -1911,7 +1914,7 @@ impl TermGateApp {
                 .exact_size(scaled(34.0))
                 .frame(
                     Frame::default()
-                        .fill(PANEL)
+                        .fill(ui_panel())
                         .inner_margin(Margin::symmetric(4, 8)),
                 )
                 .show(ui, |ui| {
@@ -1920,7 +1923,7 @@ impl TermGateApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("»").size(scaled(15.0)).color(MUTED),
+                                    RichText::new("»").size(scaled(15.0)).color(ui_muted()),
                                 )
                                 .frame(false),
                             )
@@ -1940,7 +1943,7 @@ impl TermGateApp {
             .max_size(scaled(360.0))
             .frame(
                 Frame::default()
-                    .fill(PANEL)
+                    .fill(ui_panel())
                     .inner_margin(Margin::symmetric(12, 10)),
             )
             .show(ui, |ui| {
@@ -1979,7 +1982,7 @@ impl TermGateApp {
                 .exact_size(scaled(34.0))
                 .frame(
                     Frame::default()
-                        .fill(PANEL)
+                        .fill(ui_panel())
                         .inner_margin(Margin::symmetric(4, 8)),
                 )
                 .show(ui, |ui| {
@@ -1988,7 +1991,7 @@ impl TermGateApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("«").size(scaled(15.0)).color(MUTED),
+                                    RichText::new("«").size(scaled(15.0)).color(ui_muted()),
                                 )
                                 .frame(false),
                             )
@@ -2008,7 +2011,7 @@ impl TermGateApp {
             .max_size(scaled(500.0))
             .frame(
                 Frame::default()
-                    .fill(PANEL)
+                    .fill(ui_panel())
                     .inner_margin(Margin::symmetric(12, 10)),
             )
             .show(ui, |ui| views::panel::show(ui, &mut self.state))
@@ -2020,7 +2023,7 @@ impl TermGateApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::default()
-                    .fill(BG)
+                    .fill(ui_bg())
                     .inner_margin(Margin::symmetric(14, 12)),
             )
             .show(ui, |ui| {
@@ -2049,7 +2052,7 @@ impl TermGateApp {
             .exact_size(scaled(27.0))
             .frame(
                 Frame::default()
-                    .fill(PANEL)
+                    .fill(ui_panel())
                     .inner_margin(Margin::symmetric(14, 4)),
             )
             .show(ui, |ui| {
@@ -2067,7 +2070,7 @@ impl TermGateApp {
                                 host.alias
                             ))
                             .size(scaled(10.0))
-                            .color(MUTED),
+                            .color(ui_muted()),
                         );
                         ui.add_space(12.0);
                         ui.label(
@@ -2085,13 +2088,13 @@ impl TermGateApp {
                                 )
                             })
                             .size(scaled(10.0))
-                            .color(FAINT),
+                            .color(ui_faint()),
                         );
                     } else {
                         ui.label(
                             RichText::new(lang.text("就绪", "Ready"))
                                 .size(scaled(10.0))
-                                .color(FAINT),
+                                .color(ui_faint()),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2101,13 +2104,13 @@ impl TermGateApp {
                                 env!("CARGO_PKG_VERSION")
                             ))
                             .size(scaled(9.5))
-                            .color(FAINT),
+                            .color(ui_faint()),
                         );
-                        ui.label(RichText::new("UTF-8").size(scaled(9.5)).color(FAINT));
+                        ui.label(RichText::new("UTF-8").size(scaled(9.5)).color(ui_faint()));
                         ui.label(
                             RichText::new("xterm-256color")
                                 .size(scaled(9.5))
-                                .color(FAINT),
+                                .color(ui_faint()),
                         );
                     });
                 });
@@ -2125,7 +2128,7 @@ impl TermGateApp {
             .max_size(scaled(420.0))
             .frame(
                 Frame::default()
-                    .fill(PANEL)
+                    .fill(ui_panel())
                     .inner_margin(Margin::symmetric(14, 8)),
             )
             .show(ui, |ui| views::panel::all_logs(ui, &mut self.state));
@@ -2215,8 +2218,10 @@ impl TermGateApp {
                 views::settings::Action::Apply => {
                     if let Some(draft) = self.settings_draft.take() {
                         let font_size = draft.font_size;
+                        let theme = draft.theme;
                         self.state.settings = draft;
                         crate::theme::apply_font_size(ctx, font_size);
+                        crate::theme::apply_theme(ctx, theme);
                         let _ = self.state.save();
                     }
                     self.settings_open = false;
@@ -2249,12 +2254,16 @@ impl TermGateApp {
                     .anchor(Align2::RIGHT_BOTTOM, vec2(-22.0, -44.0))
                     .show(ctx, |ui| {
                         Frame::default()
-                            .fill(PANEL_2)
-                            .stroke(Stroke::new(1.0, BORDER))
+                            .fill(ui_panel_2())
+                            .stroke(Stroke::new(1.0, ui_border()))
                             .corner_radius(8.0)
                             .inner_margin(Margin::symmetric(14, 9))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(&toast.text).size(scaled(11.5)).color(TEXT));
+                                ui.label(
+                                    RichText::new(&toast.text)
+                                        .size(scaled(11.5))
+                                        .color(ui_text()),
+                                );
                             });
                     });
             }
@@ -2284,7 +2293,7 @@ impl TermGateApp {
                                 "No update check has been run yet",
                             ))
                             .size(scaled(11.5))
-                            .color(MUTED),
+                            .color(ui_muted()),
                         );
                         ui.add_space(8.0);
                         if ui
@@ -2294,7 +2303,7 @@ impl TermGateApp {
                                     RichText::new(lang.text("检查更新", "Check for updates"))
                                         .size(scaled(11.0)),
                                 )
-                                .fill(ACCENT_SOFT),
+                                .fill(ui_accent_soft()),
                             )
                             .clicked()
                         {
@@ -2310,7 +2319,7 @@ impl TermGateApp {
                                     "Checking for updates…",
                                 ))
                                 .size(scaled(11.5))
-                                .color(MUTED),
+                                .color(ui_muted()),
                             );
                         });
                     }
@@ -2330,7 +2339,7 @@ impl TermGateApp {
                                 )
                             })
                             .size(scaled(12.5))
-                            .color(TEXT),
+                            .color(ui_text()),
                         );
                         match &release.asset {
                             Some(asset) => {
@@ -2342,7 +2351,7 @@ impl TermGateApp {
                                         format!("Installer: {}", asset.name)
                                     })
                                     .size(scaled(10.5))
-                                    .color(MUTED),
+                                    .color(ui_muted()),
                                 );
                                 if release.checksums_url.is_none() {
                                     ui.label(
@@ -2351,7 +2360,7 @@ impl TermGateApp {
                                             "Checksum file is missing; download is disabled",
                                         ))
                                         .size(scaled(10.0))
-                                        .color(RED),
+                                        .color(ui_red()),
                                     );
                                 } else if cfg!(target_os = "windows") {
                                     ui.label(
@@ -2360,7 +2369,7 @@ impl TermGateApp {
                                             "After download and SHA-256 verification, the app exits and launches the installer.",
                                         ))
                                         .size(scaled(10.0))
-                                        .color(FAINT),
+                                        .color(ui_faint()),
                                     );
                                 } else {
                                     ui.label(
@@ -2369,7 +2378,7 @@ impl TermGateApp {
                                             "After download and SHA-256 verification, the installer or its folder opens for manual installation.",
                                         ))
                                         .size(scaled(10.0))
-                                        .color(FAINT),
+                                        .color(ui_faint()),
                                     );
                                 }
                             }
@@ -2380,7 +2389,7 @@ impl TermGateApp {
                                         "No installer package for this platform",
                                     ))
                                     .size(scaled(10.5))
-                                    .color(RED),
+                                    .color(ui_red()),
                                 );
                             }
                         }
@@ -2392,7 +2401,7 @@ impl TermGateApp {
                                     ui.label(
                                         RichText::new(release.notes.trim())
                                             .size(scaled(10.0))
-                                            .color(MUTED),
+                                            .color(ui_muted()),
                                     );
                                 });
                         }
@@ -2405,9 +2414,9 @@ impl TermGateApp {
                                 egui::Button::new(
                                     RichText::new(lang.text("下载更新", "Download update"))
                                         .size(scaled(11.5))
-                                        .color(TEXT),
+                                        .color(ui_text()),
                                 )
-                                .fill(ACCENT_SOFT),
+                                .fill(ui_accent_soft()),
                             )
                             .clicked()
                         {
@@ -2424,7 +2433,7 @@ impl TermGateApp {
                                 format!("TermGate {current} is up to date (latest v{latest})")
                             })
                             .size(scaled(11.5))
-                            .color(GREEN),
+                            .color(ui_green()),
                         );
                         ui.add_space(8.0);
                         if ui
@@ -2444,7 +2453,7 @@ impl TermGateApp {
                         ui.label(
                             RichText::new(message)
                                 .size(scaled(11.0))
-                                .color(RED),
+                                .color(ui_red()),
                         );
                         ui.add_space(8.0);
                         if ui
@@ -2482,7 +2491,7 @@ impl TermGateApp {
                                 )
                             })
                             .size(scaled(11.0))
-                            .color(MUTED),
+                            .color(ui_muted()),
                         );
                         ui.add(egui::ProgressBar::new(fraction).show_percentage());
                         ui.add_space(8.0);
@@ -2499,7 +2508,7 @@ impl TermGateApp {
                         }
                     }
                     UpdateUiState::DownloadFailed { message, .. } => {
-                        ui.label(RichText::new(message).size(scaled(11.0)).color(RED));
+                        ui.label(RichText::new(message).size(scaled(11.0)).color(ui_red()));
                         ui.add_space(8.0);
                         if ui
                             .add_sized(
@@ -2507,9 +2516,9 @@ impl TermGateApp {
                                 egui::Button::new(
                                     RichText::new(lang.text("重试下载", "Retry download"))
                                         .size(scaled(11.0))
-                                        .color(TEXT),
+                                        .color(ui_text()),
                                 )
-                                .fill(ACCENT_SOFT),
+                                .fill(ui_accent_soft()),
                             )
                             .clicked()
                         {
@@ -2524,7 +2533,7 @@ impl TermGateApp {
                                     "The update was downloaded and verified. Click \"Install and exit\" to close the app and launch the installer.",
                                 ))
                                 .size(scaled(11.0))
-                                .color(TEXT),
+                                .color(ui_text()),
                             );
                         } else {
                             ui.label(
@@ -2533,14 +2542,14 @@ impl TermGateApp {
                                     "The update was downloaded and verified; the installer or its folder has been opened. Finish installation manually.",
                                 ))
                                 .size(scaled(11.0))
-                                .color(TEXT),
+                                .color(ui_text()),
                             );
                         }
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(path.display().to_string())
                                 .size(scaled(9.5))
-                                .color(FAINT),
+                                .color(ui_faint()),
                         );
                         ui.add_space(8.0);
                         if cfg!(target_os = "windows") {
@@ -2553,9 +2562,9 @@ impl TermGateApp {
                                             "Install and exit",
                                         ))
                                         .size(scaled(11.5))
-                                        .color(TEXT),
+                                        .color(ui_text()),
                                     )
-                                    .fill(ACCENT_SOFT),
+                                    .fill(ui_accent_soft()),
                                 )
                                 .clicked()
                             {
@@ -2570,9 +2579,9 @@ impl TermGateApp {
                                         "Open installer / folder",
                                     ))
                                     .size(scaled(11.5))
-                                    .color(TEXT),
+                                    .color(ui_text()),
                                 )
-                                .fill(ACCENT_SOFT),
+                                .fill(ui_accent_soft()),
                             )
                             .clicked()
                         {
