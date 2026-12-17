@@ -410,8 +410,11 @@ async fn authenticate_agent(
     {
         let mut agent = match configured {
             Some(path) if !path.trim().is_empty() => AgentClient::connect_uds(path)
+                .await
                 .map_err(|error| SshError::Agent(error.to_string()))?,
-            _ => AgentClient::connect_env().map_err(|error| SshError::Agent(error.to_string()))?,
+            _ => AgentClient::connect_env()
+                .await
+                .map_err(|error| SshError::Agent(error.to_string()))?,
         };
         return try_agent_keys(session, host, &mut agent).await;
     }
