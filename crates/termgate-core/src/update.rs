@@ -62,9 +62,23 @@ pub enum UpdateError {
     Io(#[from] std::io::Error),
 }
 
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let detail = cause.to_string();
+        if !message.contains(&detail) {
+            message.push_str(": ");
+            message.push_str(&detail);
+        }
+        source = cause.source();
+    }
+    message
+}
+
 impl From<reqwest::Error> for UpdateError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Http(error.to_string())
+        Self::Http(error_chain(&error))
     }
 }
 
@@ -89,12 +103,36 @@ struct AssetJson {
     size: Option<u64>,
 }
 
+#[cfg(windows)]
+fn add_windows_machine_roots(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    use schannel::cert_store::CertStore;
+
+    let Ok(store) = CertStore::open_local_machine("ROOT") else {
+        return builder;
+    };
+    // rustls-native-certs only reads the CurrentUser ROOT store on Windows,
+    // missing machine-wide roots (Windows' own roots and corporate/proxy CAs
+    // installed for all users), which shows up as "UnknownIssuer".
+    let mut validated = rustls::RootCertStore::empty();
+    for cert in store.certs() {
+        let der = cert.to_der();
+        if validated.add(der.to_vec().into()).is_err() {
+            continue;
+        }
+        if let Ok(cert) = reqwest::Certificate::from_der(der) {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder
+}
+
 fn http_client() -> Result<reqwest::Client, UpdateError> {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .user_agent(format!("TermGate/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .map_err(UpdateError::from)
+        .connect_timeout(Duration::from_secs(15));
+    #[cfg(windows)]
+    let builder = add_windows_machine_roots(builder);
+    builder.build().map_err(UpdateError::from)
 }
 
 fn tag_version(tag: &str) -> &str {
@@ -263,6 +301,183 @@ fn require_https(url: &str) -> Result<(), UpdateError> {
     }
 }
 
+fn truncate_detail(text: &str, max_chars: usize) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else {
+        let mut truncated: String = cleaned.chars().take(max_chars).collect();
+        truncated.push('…');
+        truncated
+    }
+}
+
+fn response_detail(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(message) = value.get("message").and_then(|value| value.as_str())
+    {
+        let mut detail = truncate_detail(message, 300);
+        if let Some(url) = value
+            .get("documentation_url")
+            .and_then(|value| value.as_str())
+        {
+            detail.push_str(&format!(" ({url})"));
+        }
+        return Some(detail);
+    }
+    Some(truncate_detail(trimmed, 300))
+}
+
+fn header_text(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn format_http_error(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> String {
+    let mut message = match status.canonical_reason() {
+        Some(reason) => format!("HTTP {} {reason}", status.as_u16()),
+        None => format!("HTTP {}", status.as_u16()),
+    };
+    if let Some(detail) = response_detail(body) {
+        message.push_str(": ");
+        message.push_str(&detail);
+    }
+    let mut meta = Vec::new();
+    if let Some(remaining) = header_text(headers, "x-ratelimit-remaining") {
+        meta.push(format!("x-ratelimit-remaining={remaining}"));
+    }
+    if let Some(reset) = header_text(headers, "x-ratelimit-reset")
+        .and_then(|value| value.parse::<i64>().ok())
+        .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0))
+    {
+        meta.push(format!(
+            "rate limit resets at {} UTC",
+            reset.format("%Y-%m-%d %H:%M:%S")
+        ));
+    }
+    if let Some(retry_after) = header_text(headers, "retry-after") {
+        meta.push(format!("retry-after={retry_after}s"));
+    }
+    if !meta.is_empty() {
+        message.push_str(" [");
+        message.push_str(&meta.join(", "));
+        message.push(']');
+    }
+    message
+}
+
+async fn http_response_error(response: reqwest::Response) -> UpdateError {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.text().await.unwrap_or_default();
+    UpdateError::Http(format_http_error(status, &headers, &body))
+}
+
+const GITHUB_LATEST_PAGE_URL: &str = "https://github.com/X-JS/TermGate/releases/latest";
+const GITHUB_RELEASES_DOWNLOAD_PREFIX: &str = "/X-JS/TermGate/releases/download/";
+
+fn tag_from_release_url(url: &reqwest::Url) -> Option<String> {
+    let segments: Vec<&str> = url.path_segments()?.collect();
+    let index = segments.iter().position(|segment| *segment == "tag")?;
+    let tag = segments.get(index + 1)?;
+    (!tag.is_empty()).then(|| (*tag).to_owned())
+}
+
+fn parse_expanded_assets(html: &str) -> Vec<UpdateAsset> {
+    let mut assets: Vec<UpdateAsset> = Vec::new();
+    let mut rest = html;
+    while let Some(offset) = rest.find(GITHUB_RELEASES_DOWNLOAD_PREFIX) {
+        let path_start = offset;
+        let after_prefix = &rest[path_start + GITHUB_RELEASES_DOWNLOAD_PREFIX.len()..];
+        // Skip `<tag>/` that follows the download prefix.
+        let Some(slash) = after_prefix.find('/') else {
+            break;
+        };
+        let after_tag = &after_prefix[slash + 1..];
+        let name_end = after_tag
+            .find(['"', '\'', '<', '&', '?', '#'])
+            .unwrap_or(after_tag.len());
+        let name = &after_tag[..name_end];
+        let path_end = GITHUB_RELEASES_DOWNLOAD_PREFIX.len() + slash + 1 + name_end;
+        if !name.is_empty() && !assets.iter().any(|asset| asset.name == name) {
+            let path = &rest[path_start..path_start + path_end];
+            assets.push(UpdateAsset {
+                name: name.to_owned(),
+                url: format!("https://github.com{path}"),
+                size: None,
+            });
+        }
+        rest = &rest[path_start + path_end..];
+    }
+    assets
+}
+
+async fn check_latest_via_web(
+    client: &reqwest::Client,
+    current_version: &str,
+) -> Result<UpdateCheckOutcome, UpdateError> {
+    let response = client
+        .get(GITHUB_LATEST_PAGE_URL)
+        .header("Accept", "text/html")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(http_response_error(response).await);
+    }
+    let tag = tag_from_release_url(response.url())
+        .ok_or_else(|| UpdateError::Parse("无法从 GitHub 发布页解析版本标签".to_owned()))?;
+    let current = semver::Version::parse(current_version)
+        .map_err(|error| UpdateError::Version(error.to_string()))?;
+    let latest = semver::Version::parse(tag_version(&tag))
+        .map_err(|error| UpdateError::Version(error.to_string()))?;
+    if !latest.pre.is_empty() || latest <= current {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            current: current.to_string(),
+            latest: latest.to_string(),
+        });
+    }
+
+    let assets_url = format!("https://github.com/X-JS/TermGate/releases/expanded_assets/{tag}");
+    let assets_response = client
+        .get(&assets_url)
+        .header("Accept", "text/html")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await?;
+    if !assets_response.status().is_success() {
+        return Err(http_response_error(assets_response).await);
+    }
+    let html = assets_response.text().await?;
+    let assets = parse_expanded_assets(&html);
+    let checksums_url = assets
+        .iter()
+        .find(|asset| asset.name.eq_ignore_ascii_case(CHECKSUMS_ASSET_NAME))
+        .map(|asset| asset.url.clone());
+    let asset = select_asset(std::env::consts::OS, std::env::consts::ARCH, &assets);
+    Ok(UpdateCheckOutcome::Available(UpdateRelease {
+        version: latest.to_string(),
+        tag: tag.clone(),
+        html_url: format!("https://github.com/X-JS/TermGate/releases/tag/{tag}"),
+        notes: String::new(),
+        published_at: None,
+        asset,
+        checksums_url,
+    }))
+}
+
 pub async fn check_latest(current_version: &str) -> Result<UpdateCheckOutcome, UpdateError> {
     let client = http_client()?;
     let response = client
@@ -273,8 +488,11 @@ pub async fn check_latest(current_version: &str) -> Result<UpdateCheckOutcome, U
         .send()
         .await?;
     let status = response.status();
+    if status.as_u16() == 403 || status.as_u16() == 429 {
+        return check_latest_via_web(&client, current_version).await;
+    }
     if !status.is_success() {
-        return Err(UpdateError::Http(format!("HTTP {}", status.as_u16())));
+        return Err(http_response_error(response).await);
     }
     let text = response.text().await?;
     parse_release(
@@ -403,6 +621,47 @@ mod tests {
             url: format!("https://example.test/{name}"),
             size: Some(123),
         }
+    }
+
+    #[test]
+    fn http_client_builds() {
+        http_client().unwrap();
+    }
+
+    #[test]
+    fn parses_web_fallback_release_url_and_assets() {
+        let url =
+            reqwest::Url::parse("https://github.com/X-JS/TermGate/releases/tag/v0.2.0").unwrap();
+        assert_eq!(tag_from_release_url(&url).as_deref(), Some("v0.2.0"));
+        let other = reqwest::Url::parse("https://github.com/X-JS/TermGate/releases").unwrap();
+        assert_eq!(tag_from_release_url(&other), None);
+
+        let html = r#"
+            <a href="/X-JS/TermGate/releases/download/v0.2.0/termgate_0.2.0_x64-setup.exe" rel="nofollow">termgate_0.2.0_x64-setup.exe</a>
+            <a href="/X-JS/TermGate/releases/download/v0.2.0/SHA256SUMS.txt">SHA256SUMS.txt</a>
+            <a href="/X-JS/TermGate/releases/download/v0.2.0/termgate_0.2.0_x64-setup.exe">duplicate</a>
+        "#;
+        let assets = parse_expanded_assets(html);
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].name, "termgate_0.2.0_x64-setup.exe");
+        assert_eq!(
+            assets[0].url,
+            "https://github.com/X-JS/TermGate/releases/download/v0.2.0/termgate_0.2.0_x64-setup.exe"
+        );
+        assert_eq!(assets[1].name, "SHA256SUMS.txt");
+    }
+
+    #[test]
+    fn formats_http_error_with_body_and_rate_limit_headers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "1797491609".parse().unwrap());
+        let body = r#"{"message":"API rate limit exceeded for 13.214.30.162.","documentation_url":"https://docs.github.com/rest"}"#;
+        let message = format_http_error(reqwest::StatusCode::FORBIDDEN, &headers, body);
+        assert!(message.starts_with("HTTP 403 Forbidden: API rate limit exceeded"));
+        assert!(message.contains("https://docs.github.com/rest"));
+        assert!(message.contains("x-ratelimit-remaining=0"));
+        assert!(message.contains("rate limit resets at"));
     }
 
     #[test]

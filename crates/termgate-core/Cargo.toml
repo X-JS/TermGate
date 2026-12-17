@@ -14,7 +14,7 @@ zeroize = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6"
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream", "system-proxy"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 russh-sftp = "4"
 russh = { version = "0.66", default-features = false, features = [
@@ -41,3 +41,7 @@ walkdir = "2"
 
 [dev-dependencies]
 rand = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+schannel = "0.1"
