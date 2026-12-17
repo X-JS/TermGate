@@ -37,6 +37,7 @@ impl From<russh_sftp::client::error::Error> for SftpError {
 #[derive(Clone, Debug)]
 pub struct RemoteEntry {
     pub name: String,
+    pub path: String,
     pub is_dir: bool,
     pub size: u64,
     pub mode: String,
@@ -68,6 +69,11 @@ pub async fn list(
             continue;
         }
         let is_dir = entry.file_type().is_dir();
+        let entry_path = if path == "/" {
+            format!("/{name}")
+        } else {
+            format!("{}/{}", path.trim_end_matches('/'), name)
+        };
         let mode = format!(
             "{}{}",
             if is_dir { "d" } else { "-" },
@@ -83,6 +89,7 @@ pub async fn list(
             .unwrap_or_else(|| "—".into());
         result.push(RemoteEntry {
             name,
+            path: entry_path,
             is_dir,
             size: metadata.len(),
             mode,

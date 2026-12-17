@@ -1,13 +1,18 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{self, Align2, FontId, Frame, Margin, RichText, Stroke, vec2};
 use termgate_core::model::{Host, HostId, HostStatus, Tunnel, TunnelStatus};
 use termgate_core::runtime::{self, Command, CoreHandle, Event};
+use termgate_core::update::{UpdateCheckOutcome, UpdateRelease};
 
 use crate::i18n::host_status_label;
 use crate::mock::LogLevel;
-use crate::state::{AppState, UiSettings, status_color};
+use crate::state::{
+    AppState, SftpDirCache, SftpDirState, SftpOpTarget, SftpRequestKind, SftpRequestRoute,
+    UiSettings, status_color,
+};
 use crate::theme::*;
 use crate::views;
 
@@ -18,11 +23,52 @@ pub struct TermGateApp {
     group_manager: views::groups::GroupManager,
     password_prompt: Option<views::password::PasswordPrompt>,
     pending_connect: Option<HostId>,
+    pending_connect_host: Option<Host>,
     pending_delete: Option<HostId>,
+    pending_close_tab: Option<u64>,
     settings_open: bool,
     settings_draft: Option<UiSettings>,
     reconnects: HashMap<u64, ReconnectPlan>,
     toast: Option<Toast>,
+    update: UpdateUiState,
+    update_dialog_open: bool,
+    pending_installer: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+enum UpdateUiState {
+    Idle,
+    Checking {
+        request_id: u64,
+        manual: bool,
+    },
+    Available(UpdateRelease),
+    UpToDate {
+        current: String,
+        latest: String,
+    },
+    CheckFailed(String),
+    Downloading {
+        request_id: u64,
+        release: UpdateRelease,
+        downloaded: u64,
+        total: u64,
+    },
+    DownloadFailed {
+        release: UpdateRelease,
+        message: String,
+    },
+    Downloaded {
+        path: PathBuf,
+    },
+}
+
+enum UpdateDialogAction {
+    Check,
+    Download,
+    CancelDownload,
+    InstallAndExit,
+    OpenLocation,
 }
 
 struct Toast {
@@ -65,12 +111,33 @@ impl TermGateApp {
             group_manager: views::groups::GroupManager::default(),
             password_prompt: None,
             pending_connect: None,
+            pending_connect_host: None,
             pending_delete: None,
+            pending_close_tab: None,
             settings_open: false,
             settings_draft: None,
             reconnects: HashMap::new(),
             toast: None,
+            update: UpdateUiState::Idle,
+            update_dialog_open: false,
+            pending_installer: None,
         };
+        if let Some(release) = app.state.cached_update_release.clone() {
+            app.update = UpdateUiState::Available(release);
+        }
+        let now = chrono::Utc::now().timestamp();
+        if app.state.settings.check_updates
+            && now.saturating_sub(app.state.last_update_check) >= 86_400
+        {
+            let request_id = app.state.next_update_request();
+            app.state.last_update_check = now;
+            let _ = app.state.save();
+            app.core.send(Command::UpdateCheck { request_id });
+            app.update = UpdateUiState::Checking {
+                request_id,
+                manual: false,
+            };
+        }
         crate::theme::apply_font_size(ctx, app.state.settings.font_size);
         let lang = app.state.settings.language;
         if let Some(error) = app.state.vault_error.clone() {
@@ -102,6 +169,34 @@ impl TermGateApp {
         });
     }
 
+    fn start_update_check(&mut self, manual: bool) {
+        let now = chrono::Utc::now().timestamp();
+        let request_id = self.state.next_update_request();
+        self.state.last_update_check = now;
+        let _ = self.state.save();
+        self.update = UpdateUiState::Checking { request_id, manual };
+        self.core.send(Command::UpdateCheck { request_id });
+    }
+
+    fn start_update_download(&mut self, release: UpdateRelease) {
+        let request_id = self.state.next_update_request();
+        let total = release
+            .asset
+            .as_ref()
+            .and_then(|asset| asset.size)
+            .unwrap_or(0);
+        self.update = UpdateUiState::Downloading {
+            request_id,
+            release: release.clone(),
+            downloaded: 0,
+            total,
+        };
+        self.core.send(Command::UpdateDownload {
+            request_id,
+            release,
+        });
+    }
+
     fn connect_host(&mut self, host_id: HostId) {
         let Some(host) = self
             .state
@@ -112,35 +207,55 @@ impl TermGateApp {
         else {
             return;
         };
+        self.state.select_host(host_id);
+        if matches!(host.status, HostStatus::Connecting | HostStatus::Connected)
+            && let Some(tab) = self
+                .state
+                .tabs
+                .iter()
+                .find(|tab| tab.host_id == host_id)
+                .map(|tab| tab.id)
+        {
+            self.state.activate_tab(tab);
+            return;
+        }
         if host.auth == termgate_core::model::AuthKind::Password
             && host.password.as_deref().is_none_or(str::is_empty)
         {
             self.pending_connect = Some(host_id);
+            self.pending_connect_host = None;
             self.password_prompt = Some(views::password::PasswordPrompt::new(host_id, host.alias));
             return;
         }
-        self.start_connect(host_id);
+        self.start_connect_with_host(host);
     }
 
-    fn start_connect(&mut self, host_id: HostId) {
+    fn connect_once(&mut self, host: Host) {
+        if host.auth == termgate_core::model::AuthKind::Password
+            && host.password.as_deref().is_none_or(str::is_empty)
+        {
+            let host_id = host.id;
+            let alias = host.alias.clone();
+            self.pending_connect = Some(host_id);
+            self.pending_connect_host = Some(host);
+            self.password_prompt = Some(views::password::PasswordPrompt::new(host_id, alias));
+            return;
+        }
+        self.start_connect_with_host(host);
+    }
+
+    fn start_connect_with_host(&mut self, host: Host) {
+        let host_id = host.id;
         let Some(tab_id) = self.state.open_host(host_id) else {
             return;
         };
         self.reconnects.remove(&tab_id);
-        let Some(host) = self
-            .state
-            .hosts
-            .iter()
-            .find(|host| host.id == host_id)
-            .cloned()
-        else {
-            return;
-        };
         if let Some(tab) = self.state.tabs.iter_mut().find(|tab| tab.id == tab_id) {
             tab.status = HostStatus::Connecting;
+            tab.title = host.alias.clone();
         }
-        if let Some(host) = self.state.hosts.iter_mut().find(|host| host.id == host_id) {
-            host.status = HostStatus::Connecting;
+        if let Some(entry) = self.state.hosts.iter_mut().find(|host| host.id == host_id) {
+            entry.status = HostStatus::Connecting;
         }
         let lang = self.state.settings.language;
         self.state.log_host(
@@ -155,7 +270,135 @@ impl TermGateApp {
         self.state
             .terminals
             .insert(tab_id, crate::state::TerminalBuffer::new(100, 30));
+        self.state.sftp_invalidate_host(host_id);
         self.core.send(Command::Connect { tab_id, host });
+    }
+
+    fn request_close_tab(&mut self, tab_id: u64) {
+        let Some(status) = self
+            .state
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.status)
+        else {
+            return;
+        };
+        if close_tab_requires_confirmation(status) {
+            self.pending_close_tab = Some(tab_id);
+        } else {
+            self.close_tab_now(tab_id);
+        }
+    }
+
+    fn close_tab_now(&mut self, tab_id: u64) {
+        let Some(host_id) = self
+            .state
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.host_id)
+        else {
+            if self.pending_close_tab == Some(tab_id) {
+                self.pending_close_tab = None;
+            }
+            return;
+        };
+        if self.pending_close_tab == Some(tab_id) {
+            self.pending_close_tab = None;
+        }
+        self.reconnects.remove(&tab_id);
+        self.state.close_tab(tab_id);
+        if !self.state.host_has_tabs(host_id) {
+            self.set_host_status(host_id, HostStatus::Disconnected);
+        }
+        self.core.send(Command::CloseTab { tab_id });
+    }
+
+    fn close_tab_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(tab_id) = self.pending_close_tab else {
+            return;
+        };
+        let Some((title, host_id)) = self
+            .state
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| (tab.title.clone(), tab.host_id))
+        else {
+            self.pending_close_tab = None;
+            return;
+        };
+        let alias = self
+            .state
+            .hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .map(|host| host.alias.clone())
+            .unwrap_or_else(|| title.clone());
+        let lang = self.state.settings.language;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new(lang.text("关闭标签", "Close tab"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(scaled(380.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(if lang.is_zh() {
+                        format!("确定关闭标签 {alias}？")
+                    } else {
+                        format!("Close tab {alias}?")
+                    })
+                    .size(scaled(12.5))
+                    .color(TEXT),
+                );
+                ui.label(
+                    RichText::new(lang.text(
+                        "关闭标签将断开 SSH 连接。",
+                        "Closing this tab will disconnect the SSH connection.",
+                    ))
+                    .size(scaled(10.0))
+                    .color(MUTED),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized(
+                                [108.0, 28.0],
+                                egui::Button::new(
+                                    RichText::new(lang.text("关闭并断开", "Close & disconnect"))
+                                        .size(scaled(11.0))
+                                        .color(TEXT),
+                                )
+                                .fill(RED.gamma_multiply(0.75)),
+                            )
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui
+                            .add_sized(
+                                [80.0, 28.0],
+                                egui::Button::new(
+                                    RichText::new(lang.text("取消", "Cancel")).size(scaled(11.0)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if confirm {
+            self.close_tab_now(tab_id);
+        } else if cancel {
+            self.pending_close_tab = None;
+        }
     }
 
     fn disconnect_host(&mut self, host_id: HostId) {
@@ -376,7 +619,8 @@ impl TermGateApp {
                     self.group_manager.error = None;
                 }
             }
-            Some(views::groups::Action::Delete(name)) => match self.state.delete_group(&name, lang) {
+            Some(views::groups::Action::Delete(name)) => match self.state.delete_group(&name, lang)
+            {
                 Ok(()) => {
                     self.group_manager.delete = None;
                     self.group_manager.error = None;
@@ -545,18 +789,14 @@ impl TermGateApp {
                                 .map(|info| tunnel_label(&info.tunnel))
                         })
                         .unwrap_or_else(|| format!("#{id}"));
-                    let log_tunnel =
-                        |state: &mut AppState, level: LogLevel, message: String| {
-                            match &tunnel_log_host {
-                                Some((host_id, alias)) => state.log_host_with_alias(
-                                    *host_id,
-                                    alias.clone(),
-                                    level,
-                                    message,
-                                ),
-                                None => state.log(level, message),
+                    let log_tunnel = |state: &mut AppState, level: LogLevel, message: String| {
+                        match &tunnel_log_host {
+                            Some((host_id, alias)) => {
+                                state.log_host_with_alias(*host_id, alias.clone(), level, message)
                             }
-                        };
+                            None => state.log(level, message),
+                        }
+                    };
                     match status {
                         TunnelStatus::Forwarding => log_tunnel(
                             &mut self.state,
@@ -600,9 +840,7 @@ impl TermGateApp {
                     }
                     if matches!(
                         status,
-                        TunnelStatus::Stopped
-                            | TunnelStatus::Failed
-                            | TunnelStatus::Disconnected
+                        TunnelStatus::Stopped | TunnelStatus::Failed | TunnelStatus::Disconnected
                     ) {
                         self.state.clear_retired_tunnel(id);
                     }
@@ -617,37 +855,87 @@ impl TermGateApp {
                     entries,
                     error,
                 } => {
-                    if request_id == self.state.sftp_last_request
-                        && self.state.active_host().map(|host| host.id) == Some(host_id)
-                    {
-                        self.state.sftp_loading = false;
-                        if error.is_none() {
-                            self.state.sftp_entries = entries;
-                            self.state.sftp_path = path;
+                    let Some(route) = self
+                        .state
+                        .take_sftp_listing_route(request_id, host_id, &path)
+                    else {
+                        continue;
+                    };
+                    let now = ctx.input(|input| input.time);
+                    let error = error.map(|error| crate::i18n::backend_error(lang, &error));
+                    match route.kind {
+                        SftpRequestKind::Current => {
+                            if self.state.panel_host().map(|host| host.id) != Some(host_id) {
+                                continue;
+                            }
+                            self.state.sftp_loading = false;
+                            if let Some(error) = error {
+                                self.state.log_host(
+                                    host_id,
+                                    LogLevel::Error,
+                                    if lang.is_zh() {
+                                        format!("读取远端目录失败：{error}")
+                                    } else {
+                                        format!("Failed to list remote directory: {error}")
+                                    },
+                                );
+                                self.state.sftp_error = Some(error.clone());
+                                self.state.sftp_cache.insert(
+                                    (host_id, path.clone()),
+                                    SftpDirCache {
+                                        entries: Vec::new(),
+                                        loaded_at: now,
+                                        state: SftpDirState::Error(error),
+                                    },
+                                );
+                            } else {
+                                self.state.sftp_path = path.clone();
+                                self.state.sftp_entries = entries.clone();
+                                self.state.sftp_error = None;
+                                self.state.sftp_cache.insert(
+                                    (host_id, path),
+                                    SftpDirCache {
+                                        entries,
+                                        loaded_at: now,
+                                        state: SftpDirState::Ready,
+                                    },
+                                );
+                            }
                         }
-                        if let Some(error) = &error {
-                            let error = crate::i18n::backend_error(lang, error);
-                            self.state.log_host(
-                                host_id,
-                                LogLevel::Error,
-                                if lang.is_zh() {
-                                    format!("读取远端目录失败：{error}")
-                                } else {
-                                    format!("Failed to list remote directory: {error}")
-                                },
-                            );
-                            self.state.sftp_error = Some(error);
-                        } else {
-                            self.state.sftp_error = None;
+                        SftpRequestKind::Expand => {
+                            let cache = if let Some(error) = error {
+                                self.state.log_host(
+                                    host_id,
+                                    LogLevel::Error,
+                                    if lang.is_zh() {
+                                        format!("读取远端目录失败：{error}")
+                                    } else {
+                                        format!("Failed to list remote directory: {error}")
+                                    },
+                                );
+                                SftpDirCache {
+                                    entries: Vec::new(),
+                                    loaded_at: now,
+                                    state: SftpDirState::Error(error),
+                                }
+                            } else {
+                                SftpDirCache {
+                                    entries,
+                                    loaded_at: now,
+                                    state: SftpDirState::Ready,
+                                }
+                            };
+                            self.state.sftp_cache.insert((host_id, path), cache);
                         }
                     }
                 }
                 Event::SftpOpDone { request_id, error } => {
-                    let _ = request_id;
-                    let host_id = self
-                        .state
-                        .sftp_host
-                        .or_else(|| self.state.active_host().map(|host| host.id));
+                    let target = self.state.sftp_op_targets.remove(&request_id);
+                    let host_id = target
+                        .as_ref()
+                        .map(|target| target.host_id)
+                        .or(self.state.sftp_host)
+                        .or_else(|| self.state.panel_host().map(|host| host.id));
                     if let Some(error) = error {
                         let error = crate::i18n::backend_error(lang, &error);
                         log_scoped(
@@ -663,6 +951,13 @@ impl TermGateApp {
                         self.state.sftp_error = Some(error.clone());
                         self.notify(ctx, error);
                     } else {
+                        if let Some(target) = target {
+                            self.state
+                                .sftp_invalidate_path(target.host_id, &target.path);
+                            if let Some(new_path) = target.new_path {
+                                self.state.sftp_invalidate_path(target.host_id, &new_path);
+                            }
+                        }
                         self.sftp_list_active();
                     }
                 }
@@ -685,6 +980,7 @@ impl TermGateApp {
                     }
                 }
                 Event::SftpDone { transfer_id, error } => {
+                    let upload_target = self.state.sftp_upload_targets.remove(&transfer_id);
                     let host_id = self
                         .state
                         .sftp_transfers
@@ -737,7 +1033,135 @@ impl TermGateApp {
                                 format!("Transfer complete: {file}")
                             },
                         );
+                        if let Some((host_id, remote)) = upload_target {
+                            self.state.sftp_invalidate_path(host_id, &remote);
+                        }
                         self.sftp_list_active();
+                    }
+                }
+                Event::UpdateChecked { request_id, result } => {
+                    let Some(manual) = (match &self.update {
+                        UpdateUiState::Checking {
+                            request_id: current,
+                            manual,
+                        } if *current == request_id => Some(*manual),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(UpdateCheckOutcome::Available(release)) => {
+                            let version = release.version.clone();
+                            self.state.cached_update_release = Some(release.clone());
+                            let _ = self.state.save();
+                            self.update = UpdateUiState::Available(release);
+                            let message = if lang.is_zh() {
+                                format!("发现新版本 v{version}")
+                            } else {
+                                format!("New version v{version} available")
+                            };
+                            self.state.log(LogLevel::Info, message.clone());
+                            self.notify(ctx, message);
+                        }
+                        Ok(UpdateCheckOutcome::UpToDate { current, latest }) => {
+                            self.state.cached_update_release = None;
+                            let _ = self.state.save();
+                            if manual {
+                                let message = if lang.is_zh() {
+                                    format!("已是最新版本（TermGate {current}）")
+                                } else {
+                                    format!("TermGate {current} is up to date")
+                                };
+                                self.state.log(LogLevel::Info, message.clone());
+                                self.notify(ctx, message);
+                            }
+                            self.update = UpdateUiState::UpToDate { current, latest };
+                        }
+                        Err(error) => {
+                            let message = crate::i18n::backend_error(lang, &error);
+                            self.state.log(
+                                LogLevel::Error,
+                                if lang.is_zh() {
+                                    format!("检查更新失败：{message}")
+                                } else {
+                                    format!("Update check failed: {message}")
+                                },
+                            );
+                            if manual {
+                                self.notify(ctx, message.clone());
+                            }
+                            self.update = UpdateUiState::CheckFailed(message);
+                        }
+                    }
+                }
+                Event::UpdateDownloadProgress {
+                    request_id,
+                    downloaded,
+                    total,
+                } => {
+                    if let UpdateUiState::Downloading {
+                        request_id: current,
+                        downloaded: current_downloaded,
+                        total: current_total,
+                        ..
+                    } = &mut self.update
+                        && *current == request_id
+                    {
+                        *current_downloaded = downloaded;
+                        *current_total = total;
+                    }
+                }
+                Event::UpdateDownloaded {
+                    request_id,
+                    result,
+                    cancelled,
+                } => {
+                    let Some(release) = (match &self.update {
+                        UpdateUiState::Downloading {
+                            request_id: current,
+                            release,
+                            ..
+                        } if *current == request_id => Some(release.clone()),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    if cancelled {
+                        self.update = UpdateUiState::Available(release);
+                        self.notify(
+                            ctx,
+                            lang.text("已取消下载更新", "Update download cancelled"),
+                        );
+                    } else {
+                        match result {
+                            Ok(path) => {
+                                let message = lang
+                                    .text(
+                                        "更新包已下载并通过 SHA-256 校验",
+                                        "Update downloaded and verified with SHA-256",
+                                    )
+                                    .to_owned();
+                                self.state.log(LogLevel::Info, message.clone());
+                                self.notify(ctx, message);
+                                if !cfg!(target_os = "windows") {
+                                    open_update_artifact(&path);
+                                }
+                                self.update = UpdateUiState::Downloaded { path };
+                            }
+                            Err(error) => {
+                                let message = crate::i18n::backend_error(lang, &error);
+                                self.state.log(
+                                    LogLevel::Error,
+                                    if lang.is_zh() {
+                                        format!("下载更新失败：{message}")
+                                    } else {
+                                        format!("Update download failed: {message}")
+                                    },
+                                );
+                                self.notify(ctx, message.clone());
+                                self.update = UpdateUiState::DownloadFailed { release, message };
+                            }
+                        }
                     }
                 }
                 Event::Error { message } => {
@@ -902,8 +1326,11 @@ impl TermGateApp {
     }
 
     fn sync_sftp(&mut self) {
-        let active = self.state.active_host().map(|host| host.id);
+        let active = self.state.panel_host().map(|host| host.id);
         if self.state.sftp_host.is_some() && self.state.sftp_host != active {
+            if let Some(old_host) = self.state.sftp_host {
+                self.state.sftp_invalidate_host(old_host);
+            }
             self.state.sftp_host = None;
             self.state.sftp_path = "/".into();
             self.state.sftp_entries.clear();
@@ -914,8 +1341,104 @@ impl TermGateApp {
         }
     }
 
+    fn sync_sftp_expanded(&mut self, ctx: &egui::Context) {
+        let Some(host_id) = self.state.sftp_host else {
+            return;
+        };
+        let now = ctx.input(|input| input.time);
+        let paths: Vec<String> = self
+            .state
+            .sftp_expanded
+            .iter()
+            .filter(|(host, _)| *host == host_id)
+            .map(|(_, path)| path.clone())
+            .collect();
+        for path in paths {
+            let needs_reload = match self.state.sftp_cache.get(&(host_id, path.clone())) {
+                None => true,
+                Some(cache) => cache.state == SftpDirState::Ready && !cache.is_fresh(now),
+            };
+            if needs_reload {
+                self.ensure_sftp_dir(host_id, path, now);
+            }
+        }
+    }
+
+    fn ensure_sftp_dir(&mut self, host_id: HostId, path: String, now: f64) {
+        let fresh = self
+            .state
+            .sftp_cache
+            .get(&(host_id, path.clone()))
+            .is_some_and(|cache| cache.is_fresh(now));
+        if fresh {
+            return;
+        }
+        if matches!(
+            self.state.sftp_cache.get(&(host_id, path.clone())),
+            Some(cache) if cache.state == SftpDirState::Loading
+        ) {
+            return;
+        }
+        let lang = self.state.settings.language;
+        let host = self
+            .state
+            .hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .cloned();
+        let Some(host) = host else {
+            return;
+        };
+        let missing_password = host.auth == termgate_core::model::AuthKind::Password
+            && host.password.as_deref().is_none_or(str::is_empty);
+        if missing_password {
+            let error = lang
+                .text(
+                    "需要先输入密码才能使用 SFTP",
+                    "A password is required before using SFTP",
+                )
+                .to_owned();
+            self.state.sftp_cache.insert(
+                (host_id, path),
+                SftpDirCache {
+                    entries: Vec::new(),
+                    loaded_at: now,
+                    state: SftpDirState::Error(error),
+                },
+            );
+            return;
+        }
+        self.state.sftp_cache.insert(
+            (host_id, path.clone()),
+            SftpDirCache {
+                entries: Vec::new(),
+                loaded_at: now,
+                state: SftpDirState::Loading,
+            },
+        );
+        self.state.sftp_requests.retain(|_, route| {
+            !(route.host_id == host_id
+                && route.kind == SftpRequestKind::Expand
+                && route.path == path)
+        });
+        let request_id = self.state.next_sftp_request();
+        self.state.sftp_requests.insert(
+            request_id,
+            SftpRequestRoute {
+                host_id,
+                path: path.clone(),
+                kind: SftpRequestKind::Expand,
+            },
+        );
+        self.core.send(Command::SftpList {
+            request_id,
+            host,
+            path,
+        });
+    }
+
     fn sftp_host(&mut self, ctx: &egui::Context) -> Option<Host> {
-        let host = self.state.active_host()?.clone();
+        let host = self.state.panel_host()?.clone();
         if host.auth == termgate_core::model::AuthKind::Password
             && host.password.as_deref().is_none_or(str::is_empty)
         {
@@ -932,7 +1455,6 @@ impl TermGateApp {
     }
 
     fn sftp_list(&mut self, host_id: HostId, path: String) {
-        let request_id = self.state.next_sftp_request();
         self.state.sftp_loading = true;
         self.state.sftp_error = None;
         self.state.sftp_host = Some(host_id);
@@ -962,6 +1484,18 @@ impl TermGateApp {
             );
             return;
         }
+        self.state.sftp_requests.retain(|_, route| {
+            !(route.host_id == host_id && route.kind == SftpRequestKind::Current)
+        });
+        let request_id = self.state.next_sftp_request();
+        self.state.sftp_requests.insert(
+            request_id,
+            SftpRequestRoute {
+                host_id,
+                path: path.clone(),
+                kind: SftpRequestKind::Current,
+            },
+        );
         self.core.send(Command::SftpList {
             request_id,
             host,
@@ -970,7 +1504,7 @@ impl TermGateApp {
     }
 
     fn sftp_list_active(&mut self) {
-        let Some(host_id) = self.state.active_host().map(|host| host.id) else {
+        let Some(host_id) = self.state.panel_host().map(|host| host.id) else {
             return;
         };
         let path = self.state.sftp_path.clone();
@@ -985,6 +1519,7 @@ impl TermGateApp {
                 let Some(host) = self.sftp_host(ctx) else {
                     return;
                 };
+                self.state.sftp_invalidate_host(host.id);
                 self.state.sftp_host = Some(host.id);
                 self.state.sftp_path = "/".into();
                 self.state.sftp_entries.clear();
@@ -1003,12 +1538,41 @@ impl TermGateApp {
                 );
                 self.sftp_list(host.id, "/".into());
             }
-            SftpAction::Refresh => self.sftp_list_active(),
+            SftpAction::Refresh => {
+                let now = ctx.input(|input| input.time);
+                if let Some(host_id) = self.state.panel_host().map(|host| host.id) {
+                    let path = self.state.sftp_path.clone();
+                    self.state.sftp_prune_expired_expanded(host_id, now);
+                    self.state.sftp_cache.remove(&(host_id, path));
+                }
+                self.sftp_list_active();
+            }
             SftpAction::Navigate(path) => {
+                if let Some(host_id) = self.state.panel_host().map(|host| host.id) {
+                    self.state
+                        .sftp_expanded
+                        .retain(|(host, _)| *host != host_id);
+                    self.state.sftp_requests.retain(|_, route| {
+                        !(route.host_id == host_id && route.kind == SftpRequestKind::Expand)
+                    });
+                }
                 self.state.sftp_path = path;
                 self.state.sftp_selected = None;
                 self.state.sftp_confirm_delete = None;
                 self.sftp_list_active();
+            }
+            SftpAction::ToggleExpand { path } => {
+                let Some(host_id) = self.state.sftp_host else {
+                    return;
+                };
+                let key = (host_id, path.clone());
+                if self.state.sftp_expanded.contains(&key) {
+                    self.state.sftp_collapse(host_id, &path);
+                } else {
+                    self.state.sftp_expanded.insert(key);
+                    let now = ctx.input(|input| input.time);
+                    self.ensure_sftp_dir(host_id, path, now);
+                }
             }
             SftpAction::Upload { local, remote } => {
                 let Some(host) = self.sftp_host(ctx) else {
@@ -1019,6 +1583,9 @@ impl TermGateApp {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| remote.clone());
                 let transfer_id = self.state.add_transfer(file, host.id);
+                self.state
+                    .sftp_upload_targets
+                    .insert(transfer_id, (host.id, remote.clone()));
                 self.core.send(Command::SftpUpload {
                     transfer_id,
                     host,
@@ -1044,6 +1611,14 @@ impl TermGateApp {
                 };
                 let request_id = self.state.next_sftp_request();
                 self.state.sftp_loading = true;
+                self.state.sftp_op_targets.insert(
+                    request_id,
+                    SftpOpTarget {
+                        host_id: host.id,
+                        path: path.clone(),
+                        new_path: None,
+                    },
+                );
                 self.core.send(Command::SftpMkdir {
                     request_id,
                     host,
@@ -1056,6 +1631,14 @@ impl TermGateApp {
                 };
                 let request_id = self.state.next_sftp_request();
                 self.state.sftp_loading = true;
+                self.state.sftp_op_targets.insert(
+                    request_id,
+                    SftpOpTarget {
+                        host_id: host.id,
+                        path: path.clone(),
+                        new_path: None,
+                    },
+                );
                 self.core.send(Command::SftpRemove {
                     request_id,
                     host,
@@ -1069,6 +1652,14 @@ impl TermGateApp {
                 };
                 let request_id = self.state.next_sftp_request();
                 self.state.sftp_loading = true;
+                self.state.sftp_op_targets.insert(
+                    request_id,
+                    SftpOpTarget {
+                        host_id: host.id,
+                        path: old.clone(),
+                        new_path: Some(new.clone()),
+                    },
+                );
                 self.core.send(Command::SftpRename {
                     request_id,
                     host,
@@ -1273,8 +1864,7 @@ impl TermGateApp {
                             self.group_manager.open = true;
                         }
                         let logs_open = self.state.logs_open;
-                        let logs_text =
-                            RichText::new(lang.text("日志", "Logs")).size(scaled(11.5));
+                        let logs_text = RichText::new(lang.text("日志", "Logs")).size(scaled(11.5));
                         let mut logs_button = egui::Button::new(logs_text);
                         if logs_open {
                             logs_button = logs_button.fill(ACCENT_SOFT);
@@ -1284,6 +1874,30 @@ impl TermGateApp {
                             .clicked()
                         {
                             self.state.logs_open = !logs_open;
+                        }
+                        if let Some(release) = self.state.cached_update_release.clone() {
+                            let label = if lang.is_zh() {
+                                format!("更新 v{}", release.version)
+                            } else {
+                                format!("Update v{}", release.version)
+                            };
+                            if ui
+                                .add_sized(
+                                    [scaled(96.0), scaled(30.0)],
+                                    egui::Button::new(
+                                        RichText::new(label).size(scaled(11.0)).color(TEXT),
+                                    )
+                                    .fill(ACCENT_SOFT)
+                                    .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.5))),
+                                )
+                                .on_hover_text(lang.text(
+                                    "发现新版本，点击查看更新",
+                                    "New version available; click to open updates",
+                                ))
+                                .clicked()
+                            {
+                                self.update_dialog_open = true;
+                            }
                         }
                     });
                 });
@@ -1334,6 +1948,9 @@ impl TermGateApp {
                 if action.new_host {
                     self.host_form =
                         Some(views::host_form::HostForm::new(self.state.groups.clone()));
+                }
+                if let Some(host_id) = action.select_host {
+                    self.state.select_host(host_id);
                 }
                 if let Some(host_id) = action.open_host {
                     self.connect_host(host_id);
@@ -1409,9 +2026,7 @@ impl TermGateApp {
             .show(ui, |ui| {
                 let action = views::terminal::show(ui, &mut self.state);
                 if let Some(tab_id) = action.close_tab {
-                    self.reconnects.remove(&tab_id);
-                    self.state.close_tab(tab_id);
-                    self.core.send(Command::CloseTab { tab_id });
+                    self.request_close_tab(tab_id);
                 }
                 if let Some((tab_id, bytes)) = action.input {
                     self.core.send(Command::Input { tab_id, bytes });
@@ -1420,18 +2035,10 @@ impl TermGateApp {
                     self.core.send(Command::Resize { tab_id, cols, rows });
                 }
                 if action.new_host {
-                    if let Some(host) = self
-                        .state
-                        .hosts
-                        .iter()
-                        .find(|host| !self.state.tabs.iter().any(|tab| tab.host_id == host.id))
-                    {
-                        let host_id = host.id;
-                        self.connect_host(host_id);
-                    } else {
-                        self.host_form =
-                            Some(views::host_form::HostForm::new(self.state.groups.clone()));
-                    }
+                    self.host_form = Some(views::host_form::HostForm::new_with_hosts(
+                        self.state.groups.clone(),
+                        self.state.hosts.clone(),
+                    ));
                 }
             });
     }
@@ -1489,9 +2096,12 @@ impl TermGateApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("TermGate 0.1.0 · egui 0.38")
-                                .size(scaled(9.5))
-                                .color(FAINT),
+                            RichText::new(format!(
+                                "TermGate {} · egui 0.38",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .size(scaled(9.5))
+                            .color(FAINT),
                         );
                         ui.label(RichText::new("UTF-8").size(scaled(9.5)).color(FAINT));
                         ui.label(
@@ -1547,6 +2157,11 @@ impl TermGateApp {
                         },
                     );
                 }
+                views::host_form::Action::Connect(host) => {
+                    self.pending_connect = None;
+                    self.pending_connect_host = None;
+                    self.connect_once(host);
+                }
                 views::host_form::Action::Cancel => {}
             }
             self.host_form = None;
@@ -1559,22 +2174,30 @@ impl TermGateApp {
         if let Some(action) = password_action {
             match action {
                 views::password::Action::Submit(host_id, password) => {
-                    if let Some(host) = self.state.hosts.iter_mut().find(|host| host.id == host_id)
-                    {
-                        host.password = Some(password);
-                    }
                     self.password_prompt = None;
                     self.pending_connect = None;
-                    self.start_connect(host_id);
+                    if let Some(mut host) = self.pending_connect_host.take() {
+                        host.password = Some(password);
+                        self.start_connect_with_host(host);
+                    } else {
+                        if let Some(host) =
+                            self.state.hosts.iter_mut().find(|host| host.id == host_id)
+                        {
+                            host.password = Some(password);
+                        }
+                        self.connect_host(host_id);
+                    }
                 }
                 views::password::Action::Cancel => {
                     self.password_prompt = None;
                     self.pending_connect = None;
+                    self.pending_connect_host = None;
                 }
             }
         }
 
         self.delete_confirmation(ctx);
+        self.close_tab_confirmation(ctx);
         self.group_manager_dialog(ctx);
 
         if self.settings_open {
@@ -1602,6 +2225,9 @@ impl TermGateApp {
                     self.settings_draft = None;
                     self.settings_open = false;
                 }
+                views::settings::Action::CheckUpdates => {
+                    self.start_update_check(true);
+                }
                 views::settings::Action::None => {
                     if !self.settings_open {
                         self.settings_draft = None;
@@ -1609,6 +2235,8 @@ impl TermGateApp {
                 }
             }
         }
+
+        self.update_dialog(ctx);
 
         if let Some(toast) = &self.toast {
             let now = ctx.input(|input| input.time);
@@ -1631,6 +2259,413 @@ impl TermGateApp {
                     });
             }
         }
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.update_dialog_open {
+            return;
+        }
+        let lang = self.state.settings.language;
+        let mut open = true;
+        let mut action: Option<UpdateDialogAction> = None;
+        egui::Window::new(lang.text("软件更新", "Software update"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(scaled(460.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.add_space(2.0);
+                match &self.update {
+                    UpdateUiState::Idle => {
+                        ui.label(
+                            RichText::new(lang.text(
+                                "尚未检查更新",
+                                "No update check has been run yet",
+                            ))
+                            .size(scaled(11.5))
+                            .color(MUTED),
+                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .add_sized(
+                                [scaled(110.0), scaled(28.0)],
+                                egui::Button::new(
+                                    RichText::new(lang.text("检查更新", "Check for updates"))
+                                        .size(scaled(11.0)),
+                                )
+                                .fill(ACCENT_SOFT),
+                            )
+                            .clicked()
+                        {
+                            action = Some(UpdateDialogAction::Check);
+                        }
+                    }
+                    UpdateUiState::Checking { .. } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(lang.text(
+                                    "正在检查更新…",
+                                    "Checking for updates…",
+                                ))
+                                .size(scaled(11.5))
+                                .color(MUTED),
+                            );
+                        });
+                    }
+                    UpdateUiState::Available(release) => {
+                        ui.label(
+                            RichText::new(if lang.is_zh() {
+                                format!(
+                                    "发现新版本 v{}（当前 v{}）",
+                                    release.version,
+                                    env!("CARGO_PKG_VERSION")
+                                )
+                            } else {
+                                format!(
+                                    "New version v{} (current v{})",
+                                    release.version,
+                                    env!("CARGO_PKG_VERSION")
+                                )
+                            })
+                            .size(scaled(12.5))
+                            .color(TEXT),
+                        );
+                        match &release.asset {
+                            Some(asset) => {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(if lang.is_zh() {
+                                        format!("安装包：{}", asset.name)
+                                    } else {
+                                        format!("Installer: {}", asset.name)
+                                    })
+                                    .size(scaled(10.5))
+                                    .color(MUTED),
+                                );
+                                if release.checksums_url.is_none() {
+                                    ui.label(
+                                        RichText::new(lang.text(
+                                            "缺少校验文件，无法下载安装",
+                                            "Checksum file is missing; download is disabled",
+                                        ))
+                                        .size(scaled(10.0))
+                                        .color(RED),
+                                    );
+                                } else if cfg!(target_os = "windows") {
+                                    ui.label(
+                                        RichText::new(lang.text(
+                                            "下载并校验 SHA-256 后，将退出应用并启动安装程序。",
+                                            "After download and SHA-256 verification, the app exits and launches the installer.",
+                                        ))
+                                        .size(scaled(10.0))
+                                        .color(FAINT),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(lang.text(
+                                            "下载并校验 SHA-256 后，将打开安装包/所在目录，请手动完成安装。",
+                                            "After download and SHA-256 verification, the installer or its folder opens for manual installation.",
+                                        ))
+                                        .size(scaled(10.0))
+                                        .color(FAINT),
+                                    );
+                                }
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new(lang.text(
+                                        "当前平台没有可用的安装包",
+                                        "No installer package for this platform",
+                                    ))
+                                    .size(scaled(10.5))
+                                    .color(RED),
+                                );
+                            }
+                        }
+                        if !release.notes.trim().is_empty() {
+                            ui.add_space(6.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(scaled(150.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(release.notes.trim())
+                                            .size(scaled(10.0))
+                                            .color(MUTED),
+                                    );
+                                });
+                        }
+                        ui.add_space(8.0);
+                        let can_download =
+                            release.asset.is_some() && release.checksums_url.is_some();
+                        if ui
+                            .add_enabled(
+                                can_download,
+                                egui::Button::new(
+                                    RichText::new(lang.text("下载更新", "Download update"))
+                                        .size(scaled(11.5))
+                                        .color(TEXT),
+                                )
+                                .fill(ACCENT_SOFT),
+                            )
+                            .clicked()
+                        {
+                            action = Some(UpdateDialogAction::Download);
+                        }
+                    }
+                    UpdateUiState::UpToDate { current, latest } => {
+                        ui.label(
+                            RichText::new(if lang.is_zh() {
+                                format!(
+                                    "已是最新版本（TermGate {current}，最新 v{latest}）"
+                                )
+                            } else {
+                                format!("TermGate {current} is up to date (latest v{latest})")
+                            })
+                            .size(scaled(11.5))
+                            .color(GREEN),
+                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .add_sized(
+                                [scaled(100.0), scaled(28.0)],
+                                egui::Button::new(
+                                    RichText::new(lang.text("检查更新", "Check for updates"))
+                                        .size(scaled(11.0)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            action = Some(UpdateDialogAction::Check);
+                        }
+                    }
+                    UpdateUiState::CheckFailed(message) => {
+                        ui.label(
+                            RichText::new(message)
+                                .size(scaled(11.0))
+                                .color(RED),
+                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .add_sized(
+                                [scaled(100.0), scaled(28.0)],
+                                egui::Button::new(
+                                    RichText::new(lang.text("重试", "Retry")).size(scaled(11.0)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            action = Some(UpdateDialogAction::Check);
+                        }
+                    }
+                    UpdateUiState::Downloading {
+                        downloaded, total, ..
+                    } => {
+                        let fraction = if *total > 0 {
+                            (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.label(
+                            RichText::new(if lang.is_zh() {
+                                format!(
+                                    "正在下载更新：{} / {}",
+                                    human_update_size(*downloaded),
+                                    human_update_size(*total)
+                                )
+                            } else {
+                                format!(
+                                    "Downloading update: {} / {}",
+                                    human_update_size(*downloaded),
+                                    human_update_size(*total)
+                                )
+                            })
+                            .size(scaled(11.0))
+                            .color(MUTED),
+                        );
+                        ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                        ui.add_space(8.0);
+                        if ui
+                            .add_sized(
+                                [scaled(86.0), scaled(28.0)],
+                                egui::Button::new(
+                                    RichText::new(lang.text("取消", "Cancel")).size(scaled(11.0)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            action = Some(UpdateDialogAction::CancelDownload);
+                        }
+                    }
+                    UpdateUiState::DownloadFailed { message, .. } => {
+                        ui.label(RichText::new(message).size(scaled(11.0)).color(RED));
+                        ui.add_space(8.0);
+                        if ui
+                            .add_sized(
+                                [scaled(120.0), scaled(28.0)],
+                                egui::Button::new(
+                                    RichText::new(lang.text("重试下载", "Retry download"))
+                                        .size(scaled(11.0))
+                                        .color(TEXT),
+                                )
+                                .fill(ACCENT_SOFT),
+                            )
+                            .clicked()
+                        {
+                            action = Some(UpdateDialogAction::Download);
+                        }
+                    }
+                    UpdateUiState::Downloaded { path } => {
+                        if cfg!(target_os = "windows") {
+                            ui.label(
+                                RichText::new(lang.text(
+                                    "更新包已下载并通过 SHA-256 校验。点击「安装并退出」将关闭应用并启动安装程序。",
+                                    "The update was downloaded and verified. Click \"Install and exit\" to close the app and launch the installer.",
+                                ))
+                                .size(scaled(11.0))
+                                .color(TEXT),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(lang.text(
+                                    "更新包已下载并通过 SHA-256 校验，已打开安装包/所在目录；请手动完成安装。",
+                                    "The update was downloaded and verified; the installer or its folder has been opened. Finish installation manually.",
+                                ))
+                                .size(scaled(11.0))
+                                .color(TEXT),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(path.display().to_string())
+                                .size(scaled(9.5))
+                                .color(FAINT),
+                        );
+                        ui.add_space(8.0);
+                        if cfg!(target_os = "windows") {
+                            if ui
+                                .add_sized(
+                                    [scaled(120.0), scaled(30.0)],
+                                    egui::Button::new(
+                                        RichText::new(lang.text(
+                                            "安装并退出",
+                                            "Install and exit",
+                                        ))
+                                        .size(scaled(11.5))
+                                        .color(TEXT),
+                                    )
+                                    .fill(ACCENT_SOFT),
+                                )
+                                .clicked()
+                            {
+                                action = Some(UpdateDialogAction::InstallAndExit);
+                            }
+                        } else if ui
+                            .add_sized(
+                                [scaled(140.0), scaled(30.0)],
+                                egui::Button::new(
+                                    RichText::new(lang.text(
+                                        "打开安装包/位置",
+                                        "Open installer / folder",
+                                    ))
+                                    .size(scaled(11.5))
+                                    .color(TEXT),
+                                )
+                                .fill(ACCENT_SOFT),
+                            )
+                            .clicked()
+                        {
+                            action = Some(UpdateDialogAction::OpenLocation);
+                        }
+                    }
+                }
+            });
+        if !open {
+            self.update_dialog_open = false;
+        }
+        match action {
+            Some(UpdateDialogAction::Check) => self.start_update_check(true),
+            Some(UpdateDialogAction::Download) => match self.update.clone() {
+                UpdateUiState::Available(release)
+                | UpdateUiState::DownloadFailed { release, .. } => {
+                    self.start_update_download(release);
+                }
+                _ => {}
+            },
+            Some(UpdateDialogAction::CancelDownload) => {
+                if let UpdateUiState::Downloading { request_id, .. } = self.update {
+                    self.core.send(Command::UpdateCancel { request_id });
+                }
+            }
+            Some(UpdateDialogAction::InstallAndExit) => {
+                if let UpdateUiState::Downloaded { path } = self.update.clone() {
+                    self.pending_installer = Some(path);
+                    let _ = self.state.save();
+                    self.update_dialog_open = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Some(UpdateDialogAction::OpenLocation) => {
+                if let UpdateUiState::Downloaded { path } = self.update.clone() {
+                    open_update_artifact(&path);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn human_update_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn open_update_artifact(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let target = path.parent().unwrap_or(path);
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+    }
+}
+
+fn launch_installer_after_exit(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        let escaped = path.display().to_string().replace('\'', "''");
+        let script = format!(
+            "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process -FilePath '{escaped}'",
+            std::process::id()
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        open_update_artifact(path);
     }
 }
 
@@ -1664,6 +2699,10 @@ fn tunnel_label(tunnel: &Tunnel) -> String {
     }
 }
 
+fn close_tab_requires_confirmation(status: HostStatus) -> bool {
+    matches!(status, HostStatus::Connecting | HostStatus::Connected)
+}
+
 fn reconnect_delay(attempts: u32) -> f64 {
     match attempts {
         0 | 1 => 2.0,
@@ -1680,6 +2719,7 @@ impl eframe::App for TermGateApp {
         self.handle_events(&ctx);
         self.process_reconnects(&ctx);
         self.sync_sftp();
+        self.sync_sftp_expanded(&ctx);
 
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::N)) {
             self.host_form = Some(views::host_form::HostForm::new(self.state.groups.clone()));
@@ -1696,6 +2736,12 @@ impl eframe::App for TermGateApp {
         self.central(ui);
         self.dialogs(&ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(path) = self.pending_installer.take() {
+            launch_installer_after_exit(&path);
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -1703,7 +2749,8 @@ fn _host(_: Host) {}
 
 #[cfg(test)]
 mod tests {
-    use super::reconnect_delay;
+    use super::{close_tab_requires_confirmation, reconnect_delay};
+    use termgate_core::model::HostStatus;
 
     #[test]
     fn reconnect_uses_backoff() {
@@ -1712,5 +2759,13 @@ mod tests {
         assert_eq!(reconnect_delay(3), 10.0);
         assert_eq!(reconnect_delay(4), 30.0);
         assert_eq!(reconnect_delay(99), 30.0);
+    }
+
+    #[test]
+    fn close_confirmation_only_for_active_connections() {
+        assert!(close_tab_requires_confirmation(HostStatus::Connected));
+        assert!(close_tab_requires_confirmation(HostStatus::Connecting));
+        assert!(!close_tab_requires_confirmation(HostStatus::Disconnected));
+        assert!(!close_tab_requires_confirmation(HostStatus::Error));
     }
 }

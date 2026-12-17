@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 
 use eframe::egui::{self, RichText, ScrollArea, vec2};
-use termgate_core::model::{Host, Tunnel, TunnelStatus};
+use termgate_core::model::{Host, HostId, Tunnel, TunnelStatus};
+use termgate_core::sftp::RemoteEntry;
 
 use crate::i18n::{Language, auth_label, group_label, host_status_label, tunnel_status_label};
 use crate::mock::{LogEntry, LogLevel};
-use crate::state::{AppState, RightTab, TransferStatus};
+use crate::state::{AppState, RightTab, SftpDirState, TransferStatus, sftp_parent_path};
 use crate::theme::*;
 
 #[derive(Default)]
@@ -21,6 +22,7 @@ pub enum SftpAction {
     Connect,
     Refresh,
     Navigate(String),
+    ToggleExpand { path: String },
     Upload { local: PathBuf, remote: String },
     Download { remote: String, local: PathBuf },
     Mkdir(String),
@@ -31,7 +33,7 @@ pub enum SftpAction {
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
     let mut action = Action::default();
-    let host = state.active_host().cloned();
+    let host = state.panel_host().cloned();
     let lang = state.settings.language;
 
     ui.horizontal(|ui| {
@@ -126,8 +128,8 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
         empty(
             ui,
             lang.text(
-                "打开一个终端标签后查看远端文件",
-                "Open a terminal tab to browse remote files",
+                "在左侧单击主机后查看远端文件",
+                "Click a host on the left to browse remote files",
             ),
         );
         return;
@@ -212,13 +214,14 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
         if ui
             .button(RichText::new(lang.text("下载", "Download")).size(scaled(10.5)))
             .clicked()
-            && let Some(name) = state.sftp_selected.clone()
-            && let Some(entry) = state.sftp_entries.iter().find(|entry| entry.name == name)
+            && let Some(selected) = state.sftp_selected.clone()
+            && let Some(entry) = state.sftp_entry_by_path(host.id, &selected)
             && !entry.is_dir
-            && let Some(local) = rfd::FileDialog::new().set_file_name(&name).save_file()
+            && let Some(name) = selected.rsplit('/').next()
+            && let Some(local) = rfd::FileDialog::new().set_file_name(name).save_file()
         {
             action.sftp = Some(SftpAction::Download {
-                remote: join_remote(&state.sftp_path, &name),
+                remote: selected,
                 local,
             });
         }
@@ -248,9 +251,10 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
             && let Some(selected) = state.sftp_selected.clone()
             && !state.sftp_name.trim().is_empty()
         {
+            let parent = sftp_parent_path(&selected);
             action.sftp = Some(SftpAction::Rename {
-                old: join_remote(&state.sftp_path, &selected),
-                new: join_remote(&state.sftp_path, state.sftp_name.trim()),
+                old: selected,
+                new: join_remote(&parent, state.sftp_name.trim()),
             });
             state.sftp_name.clear();
         }
@@ -262,13 +266,9 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
             )
             .clicked()
             && let Some(selected) = state.sftp_selected.clone()
-            && let Some(entry) = state
-                .sftp_entries
-                .iter()
-                .find(|entry| entry.name == selected)
+            && let Some(entry) = state.sftp_entry_by_path(host.id, &selected)
         {
-            state.sftp_confirm_delete =
-                Some((join_remote(&state.sftp_path, &selected), entry.is_dir));
+            state.sftp_confirm_delete = Some((selected, entry.is_dir));
         }
     });
 
@@ -343,11 +343,15 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
     ui.separator();
 
     let entries = state.sftp_entries.clone();
+    let host_id = host.id;
+    let now = ui.ctx().input(|input| input.time);
+    let mut rows = Vec::new();
+    build_sftp_rows(state, host_id, &entries, 0, now, &mut rows);
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .max_height((ui.available_height() - 96.0).max(100.0))
         .show(ui, |ui| {
-            if entries.is_empty() && !state.sftp_loading {
+            if rows.is_empty() && !state.sftp_loading {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(lang.text("目录为空", "Directory is empty"))
@@ -355,40 +359,105 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                         .color(FAINT),
                 );
             }
-            for entry in entries {
-                let selected = state.sftp_selected.as_deref() == Some(entry.name.as_str());
-                let icon = if entry.is_dir { "▸" } else { "·" };
-                let response = ui
-                    .horizontal(|ui| {
-                        let label = RichText::new(format!("{icon}  {}", entry.name))
-                            .size(scaled(11.0))
-                            .color(if entry.is_dir { TEXT } else { MUTED });
-                        let response = ui.selectable_label(selected, label);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(&entry.mtime).size(scaled(9.5)).color(FAINT));
-                            ui.label(
-                                RichText::new(if entry.is_dir {
-                                    "—".to_owned()
-                                } else {
-                                    human_size(entry.size)
+            for row in rows {
+                let depth = row.depth;
+                let expanded = row.expanded;
+                match row.kind {
+                    SftpTreeKind::Entry(entry) => {
+                        let selected = state.sftp_selected.as_deref() == Some(entry.path.as_str());
+                        ui.push_id(("sftp-entry", entry.path.clone()), |ui| {
+                            let response = ui
+                                .horizontal(|ui| {
+                                    let indent = depth as f32 * 14.0;
+                                    if indent > 0.0 {
+                                        ui.add_space(indent);
+                                    }
+                                    if entry.is_dir {
+                                        let icon = if expanded { "▾" } else { "▸" };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(icon).size(scaled(11.0)).color(
+                                                        if expanded { ACCENT } else { MUTED },
+                                                    ),
+                                                )
+                                                .frame(false)
+                                                .min_size(vec2(16.0, 16.0)),
+                                            )
+                                            .on_hover_text(lang.text(
+                                                if expanded {
+                                                    "收起目录"
+                                                } else {
+                                                    "展开目录"
+                                                },
+                                                if expanded {
+                                                    "Collapse folder"
+                                                } else {
+                                                    "Expand folder"
+                                                },
+                                            ))
+                                            .clicked()
+                                        {
+                                            action.sftp = Some(SftpAction::ToggleExpand {
+                                                path: entry.path.clone(),
+                                            });
+                                        }
+                                    } else {
+                                        ui.add_space(16.0);
+                                        ui.label(
+                                            RichText::new("·").size(scaled(11.0)).color(FAINT),
+                                        );
+                                    }
+                                    let label = RichText::new(&entry.name)
+                                        .size(scaled(11.0))
+                                        .color(if entry.is_dir { TEXT } else { MUTED });
+                                    let response = ui.selectable_label(selected, label);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(&entry.mtime)
+                                                    .size(scaled(9.5))
+                                                    .color(FAINT),
+                                            );
+                                            ui.label(
+                                                RichText::new(if entry.is_dir {
+                                                    "—".to_owned()
+                                                } else {
+                                                    human_size(entry.size)
+                                                })
+                                                .size(scaled(9.5))
+                                                .color(FAINT),
+                                            );
+                                        },
+                                    );
+                                    response
                                 })
-                                .size(scaled(9.5))
-                                .color(FAINT),
-                            );
+                                .inner;
+                            if response.clicked() {
+                                state.sftp_selected = Some(entry.path.clone());
+                            }
+                            if response.double_clicked() && entry.is_dir {
+                                action.sftp = Some(SftpAction::Navigate(entry.path.clone()));
+                            }
+                            response.on_hover_text(format!("{}  ·  {}", entry.mode, entry.name));
                         });
-                        response
-                    })
-                    .inner;
-                if response.clicked() {
-                    state.sftp_selected = Some(entry.name.clone());
+                    }
+                    SftpTreeKind::Loading => {
+                        sftp_message_row(ui, depth, lang.text("加载中…", "Loading…"), MUTED);
+                    }
+                    SftpTreeKind::Error(error) => {
+                        sftp_message_row(ui, depth, &error, RED);
+                    }
+                    SftpTreeKind::Empty => {
+                        sftp_message_row(
+                            ui,
+                            depth,
+                            lang.text("目录为空", "Directory is empty"),
+                            FAINT,
+                        );
+                    }
                 }
-                if response.double_clicked() && entry.is_dir {
-                    action.sftp = Some(SftpAction::Navigate(join_remote(
-                        &state.sftp_path,
-                        &entry.name,
-                    )));
-                }
-                response.on_hover_text(format!("{}  ·  {}", entry.mode, entry.name));
             }
         });
 
@@ -447,6 +516,85 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
     }
 }
 
+enum SftpTreeKind {
+    Entry(RemoteEntry),
+    Loading,
+    Error(String),
+    Empty,
+}
+
+struct SftpTreeRow {
+    depth: usize,
+    expanded: bool,
+    kind: SftpTreeKind,
+}
+
+fn build_sftp_rows(
+    state: &AppState,
+    host_id: HostId,
+    entries: &[RemoteEntry],
+    depth: usize,
+    now: f64,
+    rows: &mut Vec<SftpTreeRow>,
+) {
+    for entry in entries {
+        let expanded = entry.is_dir && state.sftp_expanded.contains(&(host_id, entry.path.clone()));
+        rows.push(SftpTreeRow {
+            depth,
+            expanded,
+            kind: SftpTreeKind::Entry(entry.clone()),
+        });
+        if !expanded {
+            continue;
+        }
+        match state.sftp_cache.get(&(host_id, entry.path.clone())) {
+            Some(cache) => match &cache.state {
+                SftpDirState::Ready if cache.is_fresh(now) => {
+                    if cache.entries.is_empty() {
+                        rows.push(SftpTreeRow {
+                            depth: depth + 1,
+                            expanded: false,
+                            kind: SftpTreeKind::Empty,
+                        });
+                    } else {
+                        build_sftp_rows(state, host_id, &cache.entries, depth + 1, now, rows);
+                    }
+                }
+                SftpDirState::Ready | SftpDirState::Loading => {
+                    rows.push(SftpTreeRow {
+                        depth: depth + 1,
+                        expanded: false,
+                        kind: SftpTreeKind::Loading,
+                    });
+                }
+                SftpDirState::Error(error) => {
+                    rows.push(SftpTreeRow {
+                        depth: depth + 1,
+                        expanded: false,
+                        kind: SftpTreeKind::Error(error.clone()),
+                    });
+                }
+            },
+            None => rows.push(SftpTreeRow {
+                depth: depth + 1,
+                expanded: false,
+                kind: SftpTreeKind::Loading,
+            }),
+        }
+    }
+}
+
+fn sftp_message_row(ui: &mut egui::Ui, depth: usize, text: &str, color: egui::Color32) {
+    ui.horizontal(|ui| {
+        let indent = depth as f32 * 14.0;
+        if indent > 0.0 {
+            ui.add_space(indent);
+        }
+        ui.add_space(16.0);
+        ui.label(RichText::new(text).size(scaled(10.0)).color(color));
+    });
+}
+
 fn join_remote(base: &str, name: &str) -> String {
     if base == "/" || base.is_empty() {
         format!("/{name}")
@@ -476,8 +624,8 @@ fn tunnels(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action:
         empty(
             ui,
             lang.text(
-                "打开一个终端标签后管理隧道",
-                "Open a terminal tab to manage tunnels",
+                "在左侧单击主机后管理隧道",
+                "Click a host on the left to manage tunnels",
             ),
         );
         return;
@@ -878,7 +1026,7 @@ fn tunnel_row(
 
 fn logs(ui: &mut egui::Ui, state: &mut AppState) {
     let lang = state.settings.language;
-    let has_active_host = state.active_host().is_some();
+    let has_active_host = state.panel_host().is_some();
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(lang.text("当前会话日志", "Session log"))
@@ -902,7 +1050,7 @@ fn logs(ui: &mut egui::Ui, state: &mut AppState) {
     });
     ui.add_space(4.0);
     let entries = state
-        .active_host()
+        .panel_host()
         .map(|host| host.id)
         .map(|host_id| state.logs_for_host(host_id))
         .unwrap_or_default();
@@ -1003,8 +1151,8 @@ fn info(ui: &mut egui::Ui, host: Option<&Host>, lang: Language) {
         empty(
             ui,
             lang.text(
-                "打开一个终端标签后查看主机信息",
-                "Open a terminal tab to view host information",
+                "在左侧单击主机后查看主机信息",
+                "Click a host on the left to view host information",
             ),
         );
         return;
@@ -1076,6 +1224,7 @@ fn human_size(bytes: u64) -> String {
 mod tests {
     use super::*;
     use crate::mock::{LogEntry, LogLevel};
+    use crate::state::{SFTP_CACHE_TTL, SftpDirCache};
 
     fn entry(host_alias: Option<&str>) -> LogEntry {
         LogEntry {
@@ -1125,5 +1274,110 @@ mod tests {
             })
         };
         assert!((width("14:40:27") - width("14:43:38")).abs() < 0.01);
+    }
+
+    fn sftp_entry(path: &str, is_dir: bool) -> RemoteEntry {
+        RemoteEntry {
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            path: path.to_owned(),
+            is_dir,
+            size: 0,
+            mode: if is_dir { "d755" } else { "-644" }.into(),
+            mtime: "—".into(),
+        }
+    }
+
+    #[test]
+    fn sftp_rows_render_expanded_children_and_collapse_parents() {
+        let mut state = AppState::demo();
+        state.sftp_host = Some(1);
+        state.sftp_path = "/".into();
+        let entries = vec![sftp_entry("/a", true)];
+        state.sftp_cache.insert(
+            (1, "/a".into()),
+            SftpDirCache {
+                entries: vec![sftp_entry("/a/file.txt", false)],
+                loaded_at: 5.0,
+                state: SftpDirState::Ready,
+            },
+        );
+        state.sftp_expanded.insert((1, "/a".into()));
+
+        let mut rows = Vec::new();
+        build_sftp_rows(&state, 1, &entries, 0, 10.0, &mut rows);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].depth, 0);
+        assert!(rows[0].expanded);
+        assert!(matches!(
+            &rows[1].kind,
+            SftpTreeKind::Entry(entry) if entry.name == "file.txt"
+        ));
+        assert_eq!(rows[1].depth, 1);
+
+        // Expired cache renders a loading row instead of stale entries.
+        let mut rows = Vec::new();
+        build_sftp_rows(
+            &state,
+            1,
+            &entries,
+            0,
+            5.0 + SFTP_CACHE_TTL + 1.0,
+            &mut rows,
+        );
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[1].kind, SftpTreeKind::Loading));
+
+        state.sftp_expanded.remove(&(1, "/a".into()));
+        let mut rows = Vec::new();
+        build_sftp_rows(&state, 1, &entries, 0, 10.0, &mut rows);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(
+            &rows[0].kind,
+            SftpTreeKind::Entry(entry) if entry.path == "/a"
+        ));
+    }
+
+    #[test]
+    fn sftp_rows_show_cached_empty_and_error_states() {
+        let mut state = AppState::demo();
+        state.sftp_host = Some(1);
+        let entries = vec![
+            sftp_entry("/empty", true),
+            sftp_entry("/bad", true),
+            sftp_entry("/pending", true),
+        ];
+        state.sftp_expanded.insert((1, "/empty".into()));
+        state.sftp_expanded.insert((1, "/bad".into()));
+        state.sftp_expanded.insert((1, "/pending".into()));
+        state.sftp_cache.insert(
+            (1, "/empty".into()),
+            SftpDirCache {
+                entries: Vec::new(),
+                loaded_at: 1.0,
+                state: SftpDirState::Ready,
+            },
+        );
+        state.sftp_cache.insert(
+            (1, "/bad".into()),
+            SftpDirCache {
+                entries: Vec::new(),
+                loaded_at: 1.0,
+                state: SftpDirState::Error("boom".into()),
+            },
+        );
+        let mut rows = Vec::new();
+        build_sftp_rows(&state, 1, &entries, 0, 2.0, &mut rows);
+        assert!(
+            rows.iter()
+                .any(|row| matches!(&row.kind, SftpTreeKind::Empty))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| matches!(&row.kind, SftpTreeKind::Error(error) if error == "boom"))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| matches!(&row.kind, SftpTreeKind::Loading))
+        );
     }
 }

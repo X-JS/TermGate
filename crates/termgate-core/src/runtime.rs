@@ -11,8 +11,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::model::{Host, Tunnel, TunnelStatus};
 use crate::sftp::{self, RemoteEntry};
-use crate::ssh::{self, PtyEvent, PtyHandle};
+use crate::ssh::{self, PtyEvent, PtyHandle, SshConnection};
 use crate::tunnel::{self, RunningTunnel};
+use crate::update::{self, UpdateCheckOutcome, UpdateRelease};
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -78,6 +79,16 @@ pub enum Command {
     SftpCancel {
         transfer_id: u64,
     },
+    UpdateCheck {
+        request_id: u64,
+    },
+    UpdateDownload {
+        request_id: u64,
+        release: UpdateRelease,
+    },
+    UpdateCancel {
+        request_id: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -119,6 +130,20 @@ pub enum Event {
     SftpDone {
         transfer_id: u64,
         error: Option<String>,
+    },
+    UpdateChecked {
+        request_id: u64,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    UpdateDownloadProgress {
+        request_id: u64,
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateDownloaded {
+        request_id: u64,
+        result: Result<PathBuf, String>,
+        cancelled: bool,
     },
     Error {
         message: String,
@@ -184,8 +209,12 @@ async fn dispatch(
     let sessions: Arc<Mutex<HashMap<u64, PtyHandle>>> = Arc::new(Mutex::new(HashMap::new()));
     let connects: Arc<Mutex<HashMap<u64, tokio::task::AbortHandle>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let connections: Arc<Mutex<HashMap<u64, Arc<SshConnection>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let tunnels: Arc<Mutex<HashMap<u64, RunningTunnel>>> = Arc::new(Mutex::new(HashMap::new()));
     let sftp_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let update_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let timeout = Duration::from_secs(30);
 
@@ -196,9 +225,10 @@ async fn dispatch(
                 let known_hosts = known_hosts.clone();
                 let sessions = sessions.clone();
                 let connects = connects.clone();
+                let connections = connections.clone();
                 let task = tokio::spawn(async move {
                     let connection = match ssh::connect(&host, known_hosts, timeout).await {
-                        Ok(connection) => connection,
+                        Ok(connection) => Arc::new(connection),
                         Err(error) => {
                             sink.send(Event::Closed {
                                 tab_id,
@@ -207,9 +237,11 @@ async fn dispatch(
                             return;
                         }
                     };
+                    connections.lock().await.insert(tab_id, connection.clone());
                     let mut pty = match connection.open_pty(100, 30).await {
                         Ok(pty) => pty,
                         Err(error) => {
+                            connections.lock().await.remove(&tab_id);
                             sink.send(Event::Closed {
                                 tab_id,
                                 error: Some(error.to_string()),
@@ -231,6 +263,7 @@ async fn dispatch(
                         }
                     }
                     sessions.lock().await.remove(&tab_id);
+                    connections.lock().await.remove(&tab_id);
                 });
                 if let Some(previous) = connects.lock().await.insert(tab_id, task.abort_handle()) {
                     previous.abort();
@@ -247,12 +280,24 @@ async fn dispatch(
                 }
             }
             Command::CloseTab { tab_id } => {
-                // Abort an in-flight connection so "关闭" also cancels "连接中".
-                if let Some(task) = connects.lock().await.remove(&tab_id) {
-                    task.abort();
+                // Send an explicit SSH DISCONNECT in a detached task so the
+                // dispatch loop never waits on the network. Taking the Arc out
+                // first keeps it alive even if the connect task is aborted.
+                if let Some(connection) = connections.lock().await.remove(&tab_id) {
+                    tokio::spawn(async move {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(2), connection.disconnect())
+                                .await;
+                    });
                 }
+                // Close an established PTY first; its task will observe the
+                // close, emit Event::Closed, and clean up on its own. Only an
+                // in-flight connection (no PTY yet) is aborted.
                 if let Some(handle) = sessions.lock().await.remove(&tab_id) {
                     handle.close();
+                    connects.lock().await.remove(&tab_id);
+                } else if let Some(task) = connects.lock().await.remove(&tab_id) {
+                    task.abort();
                 }
             }
             Command::TunnelStart { host, tunnel } => {
@@ -447,6 +492,48 @@ async fn dispatch(
             }
             Command::SftpCancel { transfer_id } => {
                 if let Some(token) = sftp_cancels.lock().await.get(&transfer_id) {
+                    token.cancel();
+                }
+            }
+            Command::UpdateCheck { request_id } => {
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    let result = update::check_latest(env!("CARGO_PKG_VERSION"))
+                        .await
+                        .map_err(|error| error.to_string());
+                    sink.send(Event::UpdateChecked { request_id, result });
+                });
+            }
+            Command::UpdateDownload {
+                request_id,
+                release,
+            } => {
+                let sink = sink.clone();
+                let cancels = update_cancels.clone();
+                let token = CancellationToken::new();
+                cancels.lock().await.insert(request_id, token.clone());
+                tokio::spawn(async move {
+                    let progress_sink = sink.clone();
+                    let result =
+                        update::download_and_verify(&release, token, |downloaded, total| {
+                            progress_sink.send(Event::UpdateDownloadProgress {
+                                request_id,
+                                downloaded,
+                                total,
+                            });
+                        })
+                        .await;
+                    cancels.lock().await.remove(&request_id);
+                    let cancelled = matches!(result, Err(update::UpdateError::Cancelled));
+                    sink.send(Event::UpdateDownloaded {
+                        request_id,
+                        result: result.map_err(|error| error.to_string()),
+                        cancelled,
+                    });
+                });
+            }
+            Command::UpdateCancel { request_id } => {
+                if let Some(token) = update_cancels.lock().await.get(&request_id) {
                     token.cancel();
                 }
             }

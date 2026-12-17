@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,7 @@ use termgate_core::model::{Host, HostId, HostStatus, SessionTab, Tunnel, TunnelS
 use termgate_core::secret::SecretVault;
 use termgate_core::sftp::RemoteEntry;
 use termgate_core::store::Store;
+use termgate_core::update::UpdateRelease;
 
 use crate::i18n::{Language, UNGROUPED};
 use crate::mock::{self, LogEntry, LogLevel};
@@ -45,6 +46,7 @@ pub struct UiSettings {
     pub auto_reconnect: bool,
     pub download_dir: String,
     pub osc52: bool,
+    pub check_updates: bool,
 }
 
 impl Default for UiSettings {
@@ -59,6 +61,7 @@ impl Default for UiSettings {
             auto_reconnect: false,
             download_dir: default_download_dir(),
             osc52: false,
+            check_updates: true,
         }
     }
 }
@@ -98,6 +101,48 @@ pub struct SftpTransfer {
     pub total: u64,
     pub status: TransferStatus,
     pub error: Option<String>,
+}
+
+pub const SFTP_CACHE_TTL: f64 = 60.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SftpDirState {
+    Loading,
+    Ready,
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct SftpDirCache {
+    pub entries: Vec<RemoteEntry>,
+    pub loaded_at: f64,
+    pub state: SftpDirState,
+}
+
+impl SftpDirCache {
+    pub fn is_fresh(&self, now: f64) -> bool {
+        self.state == SftpDirState::Ready && now - self.loaded_at < SFTP_CACHE_TTL
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SftpRequestKind {
+    Current,
+    Expand,
+}
+
+#[derive(Clone, Debug)]
+pub struct SftpRequestRoute {
+    pub host_id: HostId,
+    pub path: String,
+    pub kind: SftpRequestKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct SftpOpTarget {
+    pub host_id: HostId,
+    pub path: String,
+    pub new_path: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +195,7 @@ pub struct AppState {
     pub groups: Vec<String>,
     pub tabs: Vec<SessionTab>,
     pub active_tab: Option<u64>,
+    pub selected_host: Option<HostId>,
     pub next_tab_id: u64,
     pub search: String,
     pub left_open: bool,
@@ -172,9 +218,17 @@ pub struct AppState {
     pub sftp_request_seq: u64,
     pub sftp_last_request: u64,
     pub sftp_name: String,
+    pub sftp_requests: HashMap<u64, SftpRequestRoute>,
+    pub sftp_cache: HashMap<(HostId, String), SftpDirCache>,
+    pub sftp_expanded: HashSet<(HostId, String)>,
+    pub sftp_op_targets: HashMap<u64, SftpOpTarget>,
+    pub sftp_upload_targets: HashMap<u64, (HostId, String)>,
     pub sftp_confirm_delete: Option<(String, bool)>,
     pub sftp_transfers: Vec<SftpTransfer>,
     pub sftp_transfer_seq: u64,
+    pub update_request_seq: u64,
+    pub last_update_check: i64,
+    pub cached_update_release: Option<UpdateRelease>,
     pub logs: Vec<LogEntry>,
     // Master key used to encrypt credentials in SQLite. None when the OS
     // keychain is unavailable; credentials then stay memory-only.
@@ -236,6 +290,9 @@ fn settings_from_store(store: Option<&Store>) -> UiSettings {
     if let Some(value) = get("osc52") {
         settings.osc52 = value == "1" || value == "true";
     }
+    if let Some(value) = get("check_updates") {
+        settings.check_updates = value == "1" || value == "true";
+    }
     if let Some(value) = get("scrollback").and_then(|value| value.parse::<usize>().ok()) {
         settings.scrollback = value.clamp(1_000, 100_000);
     }
@@ -272,6 +329,19 @@ impl AppState {
         }
         let mut store = Store::open(&db_path).ok();
         let settings = settings_from_store(store.as_ref());
+        let last_update_check = store
+            .as_ref()
+            .and_then(|store| store.load_setting("last_update_check").ok().flatten())
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        let cached_update_release = store
+            .as_ref()
+            .and_then(|store| store.load_setting("last_update_release").ok().flatten())
+            .filter(|value| !value.trim().is_empty())
+            .and_then(|value| serde_json::from_str::<UpdateRelease>(&value).ok())
+            .filter(|release| {
+                termgate_core::update::is_newer(&release.version, env!("CARGO_PKG_VERSION"))
+            });
         let language = settings.language;
         let mut hosts = store
             .as_ref()
@@ -307,6 +377,8 @@ impl AppState {
             let _ = std::fs::remove_file(&db_path);
             let mut state = Self::empty_with_lang(language);
             state.settings = settings;
+            state.last_update_check = last_update_check;
+            state.cached_update_release = cached_update_release;
             state.persist = true;
             state.restore_secrets();
             return state;
@@ -314,6 +386,8 @@ impl AppState {
 
         let mut state = Self::empty_with_lang(language);
         state.settings = settings;
+        state.last_update_check = last_update_check;
+        state.cached_update_release = cached_update_release;
         if db_existed || !hosts.is_empty() || !tunnels.is_empty() {
             state.hosts = hosts;
             for host in &mut state.hosts {
@@ -433,6 +507,27 @@ impl AppState {
             .save_setting("osc52", if self.settings.osc52 { "1" } else { "0" })
             .map_err(|error| error.to_string())?;
         store
+            .save_setting(
+                "check_updates",
+                if self.settings.check_updates {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        store
+            .save_setting("last_update_check", &self.last_update_check.to_string())
+            .map_err(|error| error.to_string())?;
+        let release_json = self
+            .cached_update_release
+            .as_ref()
+            .and_then(|release| serde_json::to_string(release).ok())
+            .unwrap_or_default();
+        store
+            .save_setting("last_update_release", &release_json)
+            .map_err(|error| error.to_string())?;
+        store
             .save_setting("scrollback", &self.settings.scrollback.to_string())
             .map_err(|error| error.to_string())?;
         store
@@ -456,6 +551,7 @@ impl AppState {
             groups: derive_groups(&[]),
             tabs: Vec::new(),
             active_tab: None,
+            selected_host: None,
             next_tab_id: 1,
             search: String::new(),
             left_open: true,
@@ -481,9 +577,17 @@ impl AppState {
             sftp_request_seq: 0,
             sftp_last_request: 0,
             sftp_name: String::new(),
+            sftp_requests: HashMap::new(),
+            sftp_cache: HashMap::new(),
+            sftp_expanded: HashSet::new(),
+            sftp_op_targets: HashMap::new(),
+            sftp_upload_targets: HashMap::new(),
             sftp_confirm_delete: None,
             sftp_transfers: Vec::new(),
             sftp_transfer_seq: 0,
+            update_request_seq: 0,
+            last_update_check: 0,
+            cached_update_release: None,
             logs: Vec::new(),
             vault: None,
             vault_error: None,
@@ -623,7 +727,7 @@ impl AppState {
     }
 
     pub fn clear_active_logs(&mut self) {
-        if let Some(host_id) = self.active_host().map(|host| host.id) {
+        if let Some(host_id) = self.panel_host().map(|host| host.id) {
             self.clear_host_logs(host_id);
         }
     }
@@ -638,9 +742,39 @@ impl AppState {
             .and_then(|tab| self.hosts.iter().find(|host| host.id == tab.host_id))
     }
 
+    /// Host shown in the session panel: the most recently clicked host, or the
+    /// host of the active terminal tab when nothing else was selected.
+    pub fn panel_host(&self) -> Option<&Host> {
+        self.selected_host
+            .and_then(|host_id| self.hosts.iter().find(|host| host.id == host_id))
+            .or_else(|| self.active_host())
+    }
+
+    /// Single-clicking a host loads its session panel without connecting.
+    pub fn select_host(&mut self, host_id: HostId) {
+        if self.hosts.iter().any(|host| host.id == host_id) {
+            self.selected_host = Some(host_id);
+            self.right_open = true;
+        }
+    }
+
+    pub fn activate_tab(&mut self, tab_id: u64) {
+        let Some(host_id) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.host_id)
+        else {
+            return;
+        };
+        self.active_tab = Some(tab_id);
+        self.selected_host = Some(host_id);
+    }
+
     pub fn open_host(&mut self, host_id: HostId) -> Option<u64> {
         if let Some(tab) = self.tabs.iter().find(|tab| tab.host_id == host_id) {
             self.active_tab = Some(tab.id);
+            self.selected_host = Some(host_id);
             return Some(tab.id);
         }
         let host = self.hosts.iter().find(|host| host.id == host_id)?;
@@ -653,15 +787,120 @@ impl AppState {
         self.next_tab_id += 1;
         let tab_id = tab.id;
         self.active_tab = Some(tab_id);
+        self.selected_host = Some(host_id);
         self.tabs.push(tab);
         self.terminals.insert(tab_id, TerminalBuffer::new(100, 30));
         Some(tab_id)
+    }
+
+    pub fn host_has_tabs(&self, host_id: HostId) -> bool {
+        self.tabs.iter().any(|tab| tab.host_id == host_id)
+    }
+
+    pub fn sftp_collapse(&mut self, host_id: HostId, path: &str) {
+        let keys: Vec<(HostId, String)> = self
+            .sftp_expanded
+            .iter()
+            .filter(|(host, candidate)| *host == host_id && path_within(candidate, path))
+            .cloned()
+            .collect();
+        for key in keys {
+            self.sftp_expanded.remove(&key);
+        }
+    }
+
+    pub fn sftp_invalidate_subtree(&mut self, host_id: HostId, path: &str) {
+        let cache_keys: Vec<(HostId, String)> = self
+            .sftp_cache
+            .keys()
+            .filter(|(host, candidate)| *host == host_id && path_within(candidate, path))
+            .cloned()
+            .collect();
+        for key in cache_keys {
+            self.sftp_cache.remove(&key);
+        }
+        let expanded_keys: Vec<(HostId, String)> = self
+            .sftp_expanded
+            .iter()
+            .filter(|(host, candidate)| *host == host_id && path_within(candidate, path))
+            .cloned()
+            .collect();
+        for key in expanded_keys {
+            self.sftp_expanded.remove(&key);
+        }
+    }
+
+    /// Drop the parent directory listing plus any cached subtree rooted at
+    /// `path` (used after mkdir/delete/rename/upload).
+    pub fn sftp_invalidate_path(&mut self, host_id: HostId, path: &str) {
+        let parent = sftp_parent_path(path);
+        self.sftp_cache.remove(&(host_id, parent));
+        self.sftp_invalidate_subtree(host_id, path);
+    }
+
+    pub fn sftp_invalidate_host(&mut self, host_id: HostId) {
+        self.sftp_cache.retain(|(host, _), _| *host != host_id);
+        self.sftp_expanded.retain(|(host, _)| *host != host_id);
+        self.sftp_requests
+            .retain(|_, route| route.host_id != host_id);
+        self.sftp_op_targets
+            .retain(|_, target| target.host_id != host_id);
+        self.sftp_upload_targets
+            .retain(|_, (host, _)| *host != host_id);
+    }
+
+    pub fn sftp_prune_expired_expanded(&mut self, host_id: HostId, now: f64) {
+        let expired: Vec<(HostId, String)> = self
+            .sftp_expanded
+            .iter()
+            .filter(|(host, path)| {
+                *host == host_id
+                    && !self
+                        .sftp_cache
+                        .get(&(*host, (*path).clone()))
+                        .is_some_and(|cache| cache.is_fresh(now))
+            })
+            .cloned()
+            .collect();
+        for key in expired {
+            self.sftp_expanded.remove(&key);
+        }
+    }
+
+    pub fn take_sftp_listing_route(
+        &mut self,
+        request_id: u64,
+        host_id: HostId,
+        path: &str,
+    ) -> Option<SftpRequestRoute> {
+        let route = self.sftp_requests.remove(&request_id)?;
+        if route.host_id != host_id || route.path != path {
+            return None;
+        }
+        Some(route)
+    }
+
+    pub fn sftp_entry_by_path(&self, host_id: HostId, path: &str) -> Option<RemoteEntry> {
+        if self.sftp_host == Some(host_id)
+            && let Some(entry) = self.sftp_entries.iter().find(|entry| entry.path == path)
+        {
+            return Some(entry.clone());
+        }
+        for ((host, _), cache) in &self.sftp_cache {
+            if *host == host_id
+                && let Some(entry) = cache.entries.iter().find(|entry| entry.path == path)
+            {
+                return Some(entry.clone());
+            }
+        }
+        None
     }
 
     pub fn close_tab(&mut self, tab_id: u64) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
+        let closed_host = self.tabs[index].host_id;
         self.tabs.remove(index);
         self.terminals.remove(&tab_id);
         if self.active_tab == Some(tab_id) {
@@ -670,6 +909,9 @@ impl AppState {
                 .get(index.saturating_sub(1))
                 .or_else(|| self.tabs.first())
                 .map(|tab| tab.id);
+            if self.selected_host == Some(closed_host) {
+                self.selected_host = self.active_tab().map(|tab| tab.host_id);
+            }
         }
     }
 
@@ -712,6 +954,9 @@ impl AppState {
             .collect();
         self.tunnels.retain(|tunnel| tunnel.host_id != host_id);
         self.hosts.retain(|host| host.id != host_id);
+        if self.selected_host == Some(host_id) {
+            self.selected_host = self.active_tab().map(|tab| tab.host_id);
+        }
         (tab_ids, tunnel_ids)
     }
 
@@ -802,6 +1047,11 @@ impl AppState {
         self.sftp_request_seq
     }
 
+    pub fn next_update_request(&mut self) -> u64 {
+        self.update_request_seq += 1;
+        self.update_request_seq
+    }
+
     pub fn next_transfer_id(&mut self) -> u64 {
         self.sftp_transfer_seq += 1;
         self.sftp_transfer_seq
@@ -822,7 +1072,7 @@ impl AppState {
     }
 
     pub fn active_host_tunnels(&self) -> Vec<&Tunnel> {
-        let Some(host) = self.active_host() else {
+        let Some(host) = self.panel_host() else {
             return vec![];
         };
         self.tunnels
@@ -834,10 +1084,27 @@ impl AppState {
     pub fn running_tunnel_count(&self, host_id: HostId) -> usize {
         self.tunnels
             .iter()
-            .filter(|tunnel| {
-                tunnel.host_id == host_id && tunnel.status == TunnelStatus::Forwarding
-            })
+            .filter(|tunnel| tunnel.host_id == host_id && tunnel.status == TunnelStatus::Forwarding)
             .count()
+    }
+}
+
+pub fn path_within(path: &str, base: &str) -> bool {
+    if base == "/" {
+        return path.starts_with('/');
+    }
+    let base = base.trim_end_matches('/');
+    path == base || (path.starts_with(base) && path.as_bytes().get(base.len()) == Some(&b'/'))
+}
+
+pub fn sftp_parent_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".into();
+    }
+    match trimmed.rfind('/') {
+        Some(0) | None => "/".into(),
+        Some(index) => trimmed[..index].to_string(),
     }
 }
 

@@ -8,6 +8,7 @@ pub enum Action {
     None,
     Apply,
     Cancel,
+    CheckUpdates,
 }
 
 pub fn show(
@@ -19,6 +20,7 @@ pub fn show(
     let mut is_open = *open;
     let mut apply = false;
     let mut cancel = false;
+    let mut check_updates = false;
     egui::Window::new(lang.text("设置", "Settings"))
         .open(&mut is_open)
         .collapsible(false)
@@ -68,6 +70,49 @@ pub fn show(
                                 .size(scaled(11.0))
                                 .color(FAINT),
                             );
+                            ui.end_row();
+
+                            ui.label(
+                                RichText::new(lang.text("更新", "Updates"))
+                                    .size(scaled(11.0))
+                                    .color(MUTED),
+                            );
+                            ui.checkbox(
+                                &mut settings.check_updates,
+                                RichText::new(lang.text(
+                                    "启动时检查更新",
+                                    "Check for updates on startup",
+                                ))
+                                .size(scaled(10.5)),
+                            );
+                            ui.end_row();
+
+                            ui.label("");
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_sized(
+                                        [scaled(110.0), scaled(26.0)],
+                                        egui::Button::new(
+                                            RichText::new(lang.text(
+                                                "检查更新",
+                                                "Check for updates",
+                                            ))
+                                            .size(scaled(10.5)),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    check_updates = true;
+                                }
+                                ui.label(
+                                    RichText::new(lang.text(
+                                        "自动检查每 24 小时最多一次",
+                                        "Auto check at most once per 24h",
+                                    ))
+                                    .size(scaled(9.5))
+                                    .color(FAINT),
+                                );
+                            });
                             ui.end_row();
                         });
                 });
@@ -273,6 +318,8 @@ pub fn show(
         Action::Apply
     } else if cancel || !is_open {
         Action::Cancel
+    } else if check_updates {
+        Action::CheckUpdates
     } else {
         Action::None
     }

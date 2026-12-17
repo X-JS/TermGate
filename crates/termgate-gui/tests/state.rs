@@ -1,10 +1,15 @@
 use std::sync::Mutex;
 
 use termgate_core::model::Host;
+use termgate_core::sftp::RemoteEntry;
 use termgate_core::store::Store;
+use termgate_core::update::{UpdateAsset, UpdateRelease};
 use termgate_gui::i18n::{Language, UNGROUPED};
 use termgate_gui::mock::LogLevel;
-use termgate_gui::state::AppState;
+use termgate_gui::state::{
+    AppState, SFTP_CACHE_TTL, SftpDirCache, SftpDirState, SftpRequestKind, SftpRequestRoute,
+    path_within, sftp_parent_path,
+};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -30,6 +35,51 @@ fn opening_a_new_host_adds_and_activates_a_tab() {
         state.active_host().map(|host| host.alias.as_str()),
         Some("cache-01")
     );
+}
+
+#[test]
+fn single_click_selects_panel_host_without_connecting() {
+    let mut state = AppState::demo();
+    let before_tabs = state.tabs.len();
+    let before_active = state.active_tab;
+    state.right_open = false;
+    state.select_host(3);
+    assert_eq!(state.tabs.len(), before_tabs);
+    assert_eq!(state.active_tab, before_active);
+    assert_eq!(
+        state.panel_host().map(|host| host.alias.as_str()),
+        Some("cache-01")
+    );
+    assert!(state.right_open);
+    assert_eq!(state.active_host().map(|host| host.id), Some(1));
+    // Unknown hosts are ignored.
+    state.select_host(999);
+    assert_eq!(state.selected_host, Some(3));
+}
+
+#[test]
+fn opening_hosts_and_switching_tabs_sync_panel_host() {
+    let mut state = AppState::demo();
+    state.select_host(3);
+    state.open_host(2).unwrap();
+    assert_eq!(state.panel_host().map(|host| host.id), Some(2));
+    state.open_host(3).unwrap();
+    assert_eq!(state.panel_host().map(|host| host.id), Some(3));
+    state.activate_tab(1);
+    assert_eq!(state.panel_host().map(|host| host.id), Some(1));
+    state.activate_tab(999);
+    assert_eq!(state.selected_host, Some(1));
+}
+
+#[test]
+fn closing_or_deleting_selected_host_falls_back_to_active_tab() {
+    let mut state = AppState::demo();
+    state.select_host(1);
+    state.close_tab(1);
+    assert_eq!(state.panel_host().map(|host| host.id), Some(2));
+    state.select_host(3);
+    state.remove_host(3);
+    assert_eq!(state.panel_host().map(|host| host.id), Some(2));
 }
 
 #[test]
@@ -85,7 +135,9 @@ fn deleting_ungrouped_with_hosts_is_rejected() {
     let mut state = AppState::demo();
     state.ensure_group(UNGROUPED);
     state.hosts[0].group = UNGROUPED.into();
-    let err = state.delete_group(UNGROUPED, Language::English).unwrap_err();
+    let err = state
+        .delete_group(UNGROUPED, Language::English)
+        .unwrap_err();
     assert!(err.contains("cannot be deleted"));
     assert!(state.groups.iter().any(|group| group == UNGROUPED));
 }
@@ -169,6 +221,21 @@ fn missing_database_is_restored_from_backup() {
     state.settings.scrollback = 42_000;
     state.settings.connect_timeout = 42;
     state.settings.keepalive = 7;
+    state.settings.check_updates = false;
+    state.last_update_check = 1_700_000_000;
+    state.cached_update_release = Some(UpdateRelease {
+        version: "0.2.0".into(),
+        tag: "v0.2.0".into(),
+        html_url: "https://github.com/X-JS/TermGate/releases/tag/v0.2.0".into(),
+        notes: "notes".into(),
+        published_at: None,
+        asset: Some(UpdateAsset {
+            name: "termgate_0.2.0_x64-setup.exe".into(),
+            url: "https://example.test/setup.exe".into(),
+            size: Some(42),
+        }),
+        checksums_url: Some("https://example.test/SHA256SUMS.txt".into()),
+    });
     state.save().unwrap();
 
     let reloaded = AppState::load();
@@ -177,9 +244,18 @@ fn missing_database_is_restored_from_backup() {
     assert_eq!(reloaded.settings.font_size, 15.0);
     assert_eq!(reloaded.settings.terminal_font_size, 19.0);
     assert!(reloaded.settings.osc52);
+    assert!(!reloaded.settings.check_updates);
     assert_eq!(reloaded.settings.scrollback, 42_000);
     assert_eq!(reloaded.settings.connect_timeout, 42);
     assert_eq!(reloaded.settings.keepalive, 7);
+    assert_eq!(reloaded.last_update_check, 1_700_000_000);
+    assert_eq!(
+        reloaded
+            .cached_update_release
+            .as_ref()
+            .map(|release| release.version.as_str()),
+        Some("0.2.0")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -305,4 +381,152 @@ fn logs_for_host_only_returns_that_host_entries() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].message, "one");
     assert!(state.logs_for_host(3).is_empty());
+}
+
+#[test]
+fn closing_last_tab_for_host_clears_host_has_tabs() {
+    let mut state = AppState::demo();
+    assert!(state.host_has_tabs(1));
+    let tab_id = state
+        .tabs
+        .iter()
+        .find(|tab| tab.host_id == 1)
+        .map(|tab| tab.id)
+        .unwrap();
+    state.close_tab(tab_id);
+    assert!(!state.host_has_tabs(1));
+    assert!(state.host_has_tabs(2));
+}
+
+fn remote_entry(path: &str, is_dir: bool) -> RemoteEntry {
+    RemoteEntry {
+        name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+        path: path.to_owned(),
+        is_dir,
+        size: 0,
+        mode: if is_dir { "d755" } else { "-644" }.into(),
+        mtime: "—".into(),
+    }
+}
+
+fn cache(entries: Vec<RemoteEntry>, loaded_at: f64) -> SftpDirCache {
+    SftpDirCache {
+        entries,
+        loaded_at,
+        state: SftpDirState::Ready,
+    }
+}
+
+#[test]
+fn sftp_cache_ttl_and_invalidation_cover_subtrees() {
+    assert!(path_within("/a/b", "/a"));
+    assert!(path_within("/a", "/a"));
+    assert!(!path_within("/ab", "/a"));
+    assert!(path_within("/a", "/"));
+    assert_eq!(sftp_parent_path("/a/b"), "/a");
+    assert_eq!(sftp_parent_path("/a"), "/");
+    assert_eq!(sftp_parent_path("/"), "/");
+
+    let mut state = AppState::demo();
+    assert!(cache(vec![], 10.0).is_fresh(10.0 + SFTP_CACHE_TTL - 0.1));
+    assert!(!cache(vec![], 10.0).is_fresh(10.0 + SFTP_CACHE_TTL));
+    assert!(
+        !SftpDirCache {
+            entries: vec![],
+            loaded_at: 10.0,
+            state: SftpDirState::Loading,
+        }
+        .is_fresh(10.1)
+    );
+
+    state
+        .sftp_cache
+        .insert((1, "/a".into()), cache(vec![], 1.0));
+    state
+        .sftp_cache
+        .insert((1, "/a/b".into()), cache(vec![], 1.0));
+    state
+        .sftp_cache
+        .insert((1, "/a/b/c".into()), cache(vec![], 1.0));
+    state
+        .sftp_cache
+        .insert((1, "/other".into()), cache(vec![], 1.0));
+    state
+        .sftp_cache
+        .insert((2, "/a".into()), cache(vec![], 1.0));
+    state.sftp_expanded.insert((1, "/a".into()));
+    state.sftp_expanded.insert((1, "/a/b".into()));
+    state.sftp_expanded.insert((1, "/other".into()));
+
+    state.sftp_invalidate_path(1, "/a/b");
+    assert!(!state.sftp_cache.contains_key(&(1, "/a".to_owned())));
+    assert!(!state.sftp_cache.contains_key(&(1, "/a/b".to_owned())));
+    assert!(!state.sftp_cache.contains_key(&(1, "/a/b/c".to_owned())));
+    assert!(state.sftp_cache.contains_key(&(1, "/other".to_owned())));
+    assert!(state.sftp_cache.contains_key(&(2, "/a".to_owned())));
+    assert!(!state.sftp_expanded.contains(&(1, "/a/b".to_owned())));
+    assert!(state.sftp_expanded.contains(&(1, "/a".to_owned())));
+    assert!(state.sftp_expanded.contains(&(1, "/other".to_owned())));
+
+    state.sftp_invalidate_host(1);
+    assert!(state.sftp_cache.keys().all(|(host, _)| *host != 1));
+    assert!(state.sftp_expanded.iter().all(|(host, _)| *host != 1));
+    assert!(state.sftp_cache.contains_key(&(2, "/a".to_owned())));
+}
+
+#[test]
+fn sftp_listing_routes_are_matched_and_stale_responses_dropped() {
+    let mut state = AppState::demo();
+    state.sftp_requests.insert(
+        1,
+        SftpRequestRoute {
+            host_id: 1,
+            path: "/a".into(),
+            kind: SftpRequestKind::Current,
+        },
+    );
+    state.sftp_requests.insert(
+        2,
+        SftpRequestRoute {
+            host_id: 1,
+            path: "/a/b".into(),
+            kind: SftpRequestKind::Expand,
+        },
+    );
+    assert!(state.take_sftp_listing_route(1, 1, "/a").is_some());
+    assert!(state.take_sftp_listing_route(2, 1, "/wrong").is_none());
+    assert!(!state.sftp_requests.contains_key(&2));
+    assert!(state.take_sftp_listing_route(2, 1, "/a/b").is_none());
+    assert!(state.take_sftp_listing_route(99, 1, "/a").is_none());
+}
+
+#[test]
+fn sftp_expansion_cache_lookup_and_invalidation() {
+    let mut state = AppState::demo();
+    state.sftp_host = Some(1);
+    state.sftp_path = "/a".into();
+    state.sftp_entries = vec![remote_entry("/a/b", true)];
+    state.sftp_cache.insert(
+        (1, "/a/b".into()),
+        cache(vec![remote_entry("/a/b/file.txt", false)], 5.0),
+    );
+    state.sftp_expanded.insert((1, "/a/b".into()));
+    assert_eq!(
+        state
+            .sftp_entry_by_path(1, "/a/b/file.txt")
+            .map(|entry| entry.name),
+        Some("file.txt".into())
+    );
+    state.sftp_prune_expired_expanded(1, 5.0);
+    assert!(state.sftp_expanded.contains(&(1, "/a/b".to_owned())));
+    state.sftp_prune_expired_expanded(1, 5.0 + SFTP_CACHE_TTL + 1.0);
+    assert!(state.sftp_expanded.is_empty());
+
+    state.sftp_expanded.insert((1, "/a".into()));
+    state.sftp_expanded.insert((1, "/a/b".into()));
+    state.sftp_expanded.insert((1, "/ab".into()));
+    state.sftp_collapse(1, "/a");
+    assert!(!state.sftp_expanded.contains(&(1, "/a".to_owned())));
+    assert!(!state.sftp_expanded.contains(&(1, "/a/b".to_owned())));
+    assert!(state.sftp_expanded.contains(&(1, "/ab".to_owned())));
 }

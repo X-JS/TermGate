@@ -6,6 +6,7 @@ use std::time::Duration;
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, Pty};
 use termgate_core::model::{AuthKind, Host, Tunnel};
+use termgate_core::runtime::{Command, CoreHandle, Event};
 use termgate_core::ssh::{self, PtyEvent};
 use termgate_core::tunnel;
 
@@ -159,6 +160,86 @@ async fn password_auth_and_pty_echo() {
         "pty output was {:?}",
         String::from_utf8_lossy(&output)
     );
+}
+
+#[tokio::test]
+async fn disconnect_closes_pty_session() {
+    let port = start_server().await;
+    let connection = ssh::connect(&test_host(port), known_hosts_path(), Duration::from_secs(5))
+        .await
+        .expect("connect");
+    let mut pty = connection.open_pty(80, 24).await.expect("pty");
+    connection.disconnect().await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = pty.next_event().await {
+            if matches!(event, PtyEvent::Closed(_)) {
+                return true;
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    assert!(closed, "pty should close after explicit SSH DISCONNECT");
+}
+
+#[test]
+fn core_handle_close_tab_closes_session_and_emits_closed() {
+    use std::time::Instant;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = rt.block_on(start_server());
+    let data_dir = std::env::temp_dir().join(format!(
+        "termgate-runtime-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let core = CoreHandle::start(data_dir.clone(), Arc::new(|| {}));
+    let mut host = test_host(port);
+    host.id = 1;
+    core.send(Command::Connect { tab_id: 1, host });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut connected = false;
+    while Instant::now() < deadline && !connected {
+        while let Some(event) = core.try_recv() {
+            match event {
+                Event::Connected { tab_id: 1 } => {
+                    connected = true;
+                    break;
+                }
+                Event::Closed {
+                    tab_id: 1,
+                    error: Some(error),
+                } => panic!("connect failed: {error}"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(connected, "expected Connected event");
+
+    core.send(Command::CloseTab { tab_id: 1 });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut closed = false;
+    while Instant::now() < deadline && !closed {
+        while let Some(event) = core.try_recv() {
+            if matches!(event, Event::Closed { tab_id: 1, .. }) {
+                closed = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(closed, "expected Closed event after CloseTab");
+    drop(core);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 #[tokio::test]

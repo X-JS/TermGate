@@ -7,11 +7,15 @@ use crate::theme::*;
 #[allow(clippy::large_enum_variant)]
 pub enum Action {
     Save(Host),
+    Connect(Host),
     Cancel,
 }
 
 pub struct HostForm {
     pub editing: Option<HostId>,
+    pub hosts: Vec<Host>,
+    pub selected_host_id: Option<HostId>,
+    pub from_new_tab: bool,
     pub alias: String,
     pub host: String,
     pub port: u16,
@@ -38,6 +42,9 @@ impl HostForm {
         }
         Self {
             editing: None,
+            hosts: Vec::new(),
+            selected_host_id: None,
+            from_new_tab: false,
             alias: String::new(),
             host: String::new(),
             port: 22,
@@ -56,29 +63,71 @@ impl HostForm {
         }
     }
 
-    #[allow(dead_code)]
+    pub fn new_with_hosts(groups: Vec<String>, hosts: Vec<Host>) -> Self {
+        let mut form = Self::new(groups);
+        form.from_new_tab = true;
+        form.hosts = hosts;
+        form
+    }
+
     pub fn from_host(host: &Host, groups: Vec<String>) -> Self {
-        let mut groups = groups;
-        if !groups.contains(&host.group) {
-            groups.push(host.group.clone());
+        let mut form = Self::new(groups);
+        form.apply_host(host);
+        form
+    }
+
+    fn apply_host(&mut self, host: &Host) {
+        if !self.groups.contains(&host.group) {
+            self.groups.push(host.group.clone());
         }
-        Self {
-            editing: Some(host.id),
-            alias: host.alias.clone(),
-            host: host.host.clone(),
-            port: host.port,
-            username: host.username.clone(),
-            auth: host.auth,
-            password: host.password.clone().unwrap_or_default(),
-            passphrase: host.passphrase.clone().unwrap_or_default(),
-            key_path: host.key_path.clone().unwrap_or_default(),
-            agent_path: host.agent_path.clone().unwrap_or_default(),
-            group: host.group.clone(),
-            groups,
-            tags: host.tags.join(", "),
-            proxy_jump: host.proxy_jump.join(", "),
-            description: host.description.clone(),
-            error: None,
+        self.editing = Some(host.id);
+        self.selected_host_id = Some(host.id);
+        self.alias = host.alias.clone();
+        self.host = host.host.clone();
+        self.port = host.port;
+        self.username = host.username.clone();
+        self.auth = host.auth;
+        self.password = host.password.clone().unwrap_or_default();
+        self.passphrase = host.passphrase.clone().unwrap_or_default();
+        self.key_path = host.key_path.clone().unwrap_or_default();
+        self.agent_path = host.agent_path.clone().unwrap_or_default();
+        self.group = host.group.clone();
+        self.tags = host.tags.join(", ");
+        self.proxy_jump = host.proxy_jump.join(", ");
+        self.description = host.description.clone();
+        self.error = None;
+    }
+
+    fn reset_fields(&mut self) {
+        self.editing = None;
+        self.selected_host_id = None;
+        self.alias.clear();
+        self.host.clear();
+        self.port = 22;
+        self.username.clear();
+        self.auth = AuthKind::Password;
+        self.password.clear();
+        self.passphrase.clear();
+        self.key_path = "~/.ssh/id_ed25519".into();
+        self.agent_path.clear();
+        self.group = UNGROUPED.to_owned();
+        self.tags.clear();
+        self.proxy_jump.clear();
+        self.description.clear();
+        self.error = None;
+    }
+
+    fn title(&self, lang: Language) -> &'static str {
+        if self.from_new_tab {
+            if self.selected_host_id.is_some() {
+                lang.text("连接主机", "Connect host")
+            } else {
+                lang.text("新建主机", "New host")
+            }
+        } else if self.editing.is_some() {
+            lang.text("编辑主机", "Edit host")
+        } else {
+            lang.text("新建主机", "New host")
         }
     }
 
@@ -86,11 +135,7 @@ impl HostForm {
         let mut open = true;
         let mut action = None;
 
-        egui::Window::new(if self.editing.is_some() {
-            lang.text("编辑主机", "Edit host")
-        } else {
-            lang.text("新建主机", "New host")
-        })
+        egui::Window::new(self.title(lang))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -98,6 +143,46 @@ impl HostForm {
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.add_space(2.0);
+            if self.from_new_tab {
+                ui.horizontal(|ui| {
+                    field_label(ui, lang.text("存量主机", "Existing host"));
+                    let mut choice = self.selected_host_id;
+                    let selected_text = self
+                        .selected_host_id
+                        .and_then(|id| self.hosts.iter().find(|host| host.id == id))
+                        .map(|host| format!("{} ({})", host.alias, host.endpoint()))
+                        .unwrap_or_else(|| {
+                            lang.text("— 新建主机 —", "— New host —").to_owned()
+                        });
+                    egui::ComboBox::from_id_salt("existing-host-picker")
+                        .selected_text(selected_text)
+                        .width(380.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut choice,
+                                None,
+                                lang.text("— 新建主机 —", "— New host —"),
+                            );
+                            for host in &self.hosts {
+                                let label = format!("{} ({})", host.alias, host.endpoint());
+                                ui.selectable_value(&mut choice, Some(host.id), label);
+                            }
+                        });
+                    if choice != self.selected_host_id {
+                        match choice {
+                            Some(id) => {
+                                if let Some(host) =
+                                    self.hosts.iter().find(|host| host.id == id).cloned()
+                                {
+                                    self.apply_host(&host);
+                                }
+                            }
+                            None => self.reset_fields(),
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
             egui::Grid::new("host-form-grid")
                 .num_columns(2)
                 .spacing([14.0, 8.0])
@@ -246,16 +331,53 @@ impl HostForm {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let selected_existing =
+                        self.from_new_tab && self.selected_host_id.is_some();
+                    if selected_existing
+                        && ui
+                            .add_sized(
+                                [96.0, 30.0],
+                                egui::Button::new(
+                                    RichText::new(lang.text("连接", "Connect"))
+                                        .size(scaled(12.0))
+                                        .color(TEXT),
+                                )
+                                .fill(ACCENT_SOFT)
+                                .stroke(egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.55))),
+                            )
+                            .clicked()
+                    {
+                        match self.build_connect(lang) {
+                            Ok(host) => action = Some(Action::Connect(host)),
+                            Err(error) => self.error = Some(error),
+                        }
+                    }
+                    let save_label = if selected_existing {
+                        lang.text("保存修改", "Save changes")
+                    } else {
+                        lang.text("保存", "Save")
+                    };
                     if ui
                         .add_sized(
-                            [86.0, 30.0],
+                            [96.0, 30.0],
                             egui::Button::new(
-                                RichText::new(lang.text("保存", "Save"))
+                                RichText::new(save_label)
                                     .size(scaled(12.0))
                                     .color(TEXT),
                             )
-                            .fill(ACCENT_SOFT)
-                            .stroke(egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.55))),
+                            .fill(if selected_existing {
+                                PANEL_2
+                            } else {
+                                ACCENT_SOFT
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if selected_existing {
+                                    BORDER
+                                } else {
+                                    ACCENT.gamma_multiply(0.55)
+                                },
+                            )),
                         )
                         .clicked()
                     {
@@ -299,6 +421,14 @@ impl HostForm {
     }
 
     fn build(&self, lang: Language) -> Result<Host, String> {
+        self.build_inner(lang, true)
+    }
+
+    fn build_connect(&self, lang: Language) -> Result<Host, String> {
+        self.build_inner(lang, false)
+    }
+
+    fn build_inner(&self, lang: Language, require_password: bool) -> Result<Host, String> {
         let alias = self.alias.trim();
         if alias.is_empty() {
             return Err(lang.text("别名不能为空", "Alias cannot be empty").into());
@@ -322,7 +452,7 @@ impl HostForm {
         if username.is_empty() {
             return Err(lang.text("用户不能为空", "User cannot be empty").into());
         }
-        if self.auth == AuthKind::Password && self.password.is_empty() {
+        if require_password && self.auth == AuthKind::Password && self.password.is_empty() {
             return Err(lang
                 .text(
                     "密码认证需要填写密码",
@@ -391,4 +521,107 @@ impl Default for HostForm {
 
 fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(scaled(11.0)).color(MUTED));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_host() -> Host {
+        Host {
+            id: 7,
+            alias: "web-01".into(),
+            host: "10.0.0.5".into(),
+            port: 2222,
+            username: "deploy".into(),
+            auth: AuthKind::Key,
+            key_path: Some("~/.ssh/id_ed25519".into()),
+            agent_path: None,
+            group: "Production".into(),
+            tags: vec!["web".into(), "nginx".into()],
+            description: "primary".into(),
+            proxy_jump: vec!["bastion".into()],
+            password: None,
+            passphrase: Some("secret".into()),
+            status: HostStatus::Disconnected,
+        }
+    }
+
+    #[test]
+    fn from_host_prefills_all_fields_including_proxy_jump() {
+        let form = HostForm::from_host(&sample_host(), vec!["Production".into()]);
+        assert_eq!(form.editing, Some(7));
+        assert_eq!(form.alias, "web-01");
+        assert_eq!(form.host, "10.0.0.5");
+        assert_eq!(form.port, 2222);
+        assert_eq!(form.username, "deploy");
+        assert_eq!(form.auth, AuthKind::Key);
+        assert_eq!(form.passphrase, "secret");
+        assert_eq!(form.tags, "web, nginx");
+        assert_eq!(form.proxy_jump, "bastion");
+        assert!(!form.from_new_tab);
+
+        let built = form.build(Language::English).unwrap();
+        assert_eq!(built.id, 7);
+        assert_eq!(built.proxy_jump, vec!["bastion"]);
+        assert_eq!(built.tags, vec!["web", "nginx"]);
+    }
+
+    #[test]
+    fn selecting_new_host_resets_fields_and_clears_editing() {
+        let mut form = HostForm::new_with_hosts(vec!["Production".into()], vec![sample_host()]);
+        assert!(form.from_new_tab);
+        form.alias = "changed".into();
+        form.proxy_jump = "jump".into();
+        form.apply_host(&sample_host());
+        assert_eq!(form.editing, Some(7));
+        assert_eq!(form.selected_host_id, Some(7));
+
+        form.reset_fields();
+        assert_eq!(form.editing, None);
+        assert_eq!(form.selected_host_id, None);
+        assert!(form.alias.is_empty());
+        assert!(form.host.is_empty());
+        assert_eq!(form.port, 22);
+        assert_eq!(form.auth, AuthKind::Password);
+        assert!(form.proxy_jump.is_empty());
+        assert!(form.groups.contains(&"Production".to_owned()));
+    }
+
+    #[test]
+    fn picker_only_exists_for_new_tab_entry() {
+        let form = HostForm::new(Vec::new());
+        assert!(!form.from_new_tab);
+        assert!(form.hosts.is_empty());
+
+        let edited = HostForm::from_host(&sample_host(), Vec::new());
+        assert!(!edited.from_new_tab);
+
+        let picker = HostForm::new_with_hosts(Vec::new(), vec![sample_host()]);
+        assert!(picker.from_new_tab);
+        assert_eq!(picker.hosts.len(), 1);
+    }
+
+    #[test]
+    fn one_shot_connect_allows_empty_password_but_save_requires_it() {
+        let mut host = sample_host();
+        host.id = 3;
+        host.auth = AuthKind::Password;
+        host.password = Some("secret".into());
+        let form = HostForm::from_host(&host, Vec::new());
+        let mut form = HostForm {
+            from_new_tab: true,
+            hosts: vec![host],
+            ..form
+        };
+        form.password.clear();
+        assert!(form.build(Language::English).is_err());
+        let connect = form.build_connect(Language::English).unwrap();
+        assert_eq!(connect.id, 3);
+        assert!(connect.password.is_none());
+        assert_eq!(connect.alias, "web-01");
+
+        form.selected_host_id = Some(3);
+        assert_eq!(form.build_connect(Language::English).unwrap().id, 3);
+    }
 }
