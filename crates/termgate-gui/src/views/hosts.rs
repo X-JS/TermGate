@@ -12,6 +12,7 @@ use crate::theme::*;
 #[derive(Default)]
 pub struct Action {
     pub new_host: bool,
+    pub select_host: Option<HostId>,
     pub open_host: Option<HostId>,
     pub disconnect_host: Option<HostId>,
     pub edit_host: Option<HostId>,
@@ -99,8 +100,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
     }
     groups.extend(by_group);
 
-    let active_host = state.active_host().map(|host| host.id);
-    let mut clicked = None;
+    let selected_host = state.panel_host().map(|host| host.id);
     let list_height = (ui.available_height() - 8.0).max(120.0);
 
     ScrollArea::vertical()
@@ -135,29 +135,47 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
                     ui.add_space(2.0);
                     for index in indices {
                         let host = &state.hosts[index];
-                        if host_row(ui, host, active_host == Some(host.id), lang, &mut action) {
-                            clicked = Some(host.id);
-                        }
+                        host_row(ui, host, selected_host == Some(host.id), lang, &mut action);
                     }
                     ui.add_space(4.0);
                 });
             }
         });
 
-    if let Some(host_id) = clicked {
-        action.open_host = Some(host_id);
-    }
-
     action
 }
 
-fn host_row(
-    ui: &mut egui::Ui,
-    host: &Host,
-    active: bool,
-    lang: Language,
-    action: &mut Action,
-) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostClick {
+    Select,
+    Connect,
+}
+
+fn click_kind(double_clicked: bool, clicked: bool) -> Option<HostClick> {
+    if double_clicked {
+        Some(HostClick::Connect)
+    } else if clicked {
+        Some(HostClick::Select)
+    } else {
+        None
+    }
+}
+
+fn hover_hint(lang: Language, status: HostStatus) -> &'static str {
+    if matches!(status, HostStatus::Connected | HostStatus::Connecting) {
+        lang.text(
+            "单击：查看会话面板 · 右键：关闭 / 编辑 / 删除",
+            "Click: show session panel · Right-click: close / edit / delete",
+        )
+    } else {
+        lang.text(
+            "单击：查看会话面板 · 双击：连接 · 右键：编辑 / 删除",
+            "Click: show session panel · Double-click: connect · Right-click: edit / delete",
+        )
+    }
+}
+
+fn host_row(ui: &mut egui::Ui, host: &Host, active: bool, lang: Language, action: &mut Action) {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, scaled(54.0)), Sense::click());
     let painter = ui.painter();
@@ -231,14 +249,55 @@ fn host_row(
         }
     });
 
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    match click_kind(response.double_clicked(), response.clicked()) {
+        Some(HostClick::Connect) => action.open_host = Some(host.id),
+        Some(HostClick::Select) => action.select_host = Some(host.id),
+        None => {}
     }
-    let clicked = response.clicked();
-    response.on_hover_text(lang.text("右键：编辑 / 删除", "Right-click: edit / delete"));
-    clicked
+    response.on_hover_text(hover_hint(lang, host.status));
 }
 
 fn text_color(active: bool) -> Color32 {
     if active { ACCENT } else { TEXT }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_hint_follows_connection_state() {
+        assert_eq!(
+            hover_hint(Language::Chinese, HostStatus::Connected),
+            "单击：查看会话面板 · 右键：关闭 / 编辑 / 删除"
+        );
+        assert_eq!(
+            hover_hint(Language::Chinese, HostStatus::Connecting),
+            "单击：查看会话面板 · 右键：关闭 / 编辑 / 删除"
+        );
+        assert_eq!(
+            hover_hint(Language::Chinese, HostStatus::Disconnected),
+            "单击：查看会话面板 · 双击：连接 · 右键：编辑 / 删除"
+        );
+        assert_eq!(
+            hover_hint(Language::Chinese, HostStatus::Error),
+            "单击：查看会话面板 · 双击：连接 · 右键：编辑 / 删除"
+        );
+        assert_eq!(
+            hover_hint(Language::English, HostStatus::Connected),
+            "Click: show session panel · Right-click: close / edit / delete"
+        );
+        assert_eq!(
+            hover_hint(Language::English, HostStatus::Disconnected),
+            "Click: show session panel · Double-click: connect · Right-click: edit / delete"
+        );
+    }
+
+    #[test]
+    fn single_click_selects_and_double_click_connects() {
+        assert_eq!(click_kind(false, false), None);
+        assert_eq!(click_kind(false, true), Some(HostClick::Select));
+        assert_eq!(click_kind(true, false), Some(HostClick::Connect));
+        assert_eq!(click_kind(true, true), Some(HostClick::Connect));
+    }
 }

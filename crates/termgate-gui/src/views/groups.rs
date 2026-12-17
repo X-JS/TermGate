@@ -93,7 +93,9 @@ pub fn show(
                     .add_sized(
                         [84.0, 28.0],
                         egui::Button::new(
-                            RichText::new(lang.text("新建", "Create")).size(scaled(11.5)).color(TEXT),
+                            RichText::new(lang.text("新建", "Create"))
+                                .size(scaled(11.5))
+                                .color(TEXT),
                         )
                         .fill(ACCENT_SOFT),
                     )
@@ -101,11 +103,15 @@ pub fn show(
                 {
                     let name = manager.draft.trim().to_owned();
                     if name.is_empty() {
-                        manager.error =
-                            Some(lang.text("分组名不能为空", "Group name cannot be empty").into());
+                        manager.error = Some(
+                            lang.text("分组名不能为空", "Group name cannot be empty")
+                                .into(),
+                        );
                     } else if groups.iter().any(|group| group == &name) {
-                        manager.error =
-                            Some(lang.text("分组名已存在", "Group name already exists").into());
+                        manager.error = Some(
+                            lang.text("分组名已存在", "Group name already exists")
+                                .into(),
+                        );
                     } else {
                         manager.error = None;
                         manager.draft.clear();
@@ -351,17 +357,27 @@ mod tests {
 
     #[test]
     fn request_delete_rejects_non_empty_group_and_clears_pending_delete() {
-        let mut manager = GroupManager::default();
-        manager.delete = Some("Empty".into());
+        let mut manager = GroupManager {
+            delete: Some("Empty".into()),
+            ..Default::default()
+        };
         manager.request_delete("Production", 2, Language::English);
         assert!(manager.delete.is_none());
-        assert!(manager.error.as_deref().unwrap().contains("cannot be deleted"));
+        assert!(
+            manager
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("cannot be deleted")
+        );
     }
 
     #[test]
     fn request_delete_accepts_empty_group_and_clears_error() {
-        let mut manager = GroupManager::default();
-        manager.error = Some("old".into());
+        let mut manager = GroupManager {
+            error: Some("old".into()),
+            ..Default::default()
+        };
         manager.request_delete("Empty", 0, Language::English);
         assert_eq!(manager.delete.as_deref(), Some("Empty"));
         assert!(manager.error.is_none());
@@ -369,9 +385,11 @@ mod tests {
 
     #[test]
     fn cancel_and_reset_clear_delete_and_error() {
-        let mut manager = GroupManager::default();
-        manager.delete = Some("Empty".into());
-        manager.error = Some("err".into());
+        let mut manager = GroupManager {
+            delete: Some("Empty".into()),
+            error: Some("err".into()),
+            ..Default::default()
+        };
         manager.cancel_delete();
         assert!(manager.delete.is_none());
         assert!(manager.error.is_none());

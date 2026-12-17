@@ -1,10 +1,19 @@
 use eframe::egui::{
     self, Align2, Color32, FontId, Frame, Margin, Rect, RichText, Sense, Stroke, pos2, vec2,
 };
-use termgate_core::model::Host;
+use termgate_core::model::{Host, HostStatus};
 
 use crate::state::{AppState, status_color};
 use crate::theme::*;
+
+const CURSOR_BLINK_HZ: f64 = 1.6;
+const CURSOR_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(300);
+
+fn cursor_visible(status: HostStatus, remote_hidden: bool, time: f64) -> bool {
+    status == HostStatus::Connected
+        && !remote_hidden
+        && ((time * CURSOR_BLINK_HZ) as i64).rem_euclid(2) == 0
+}
 
 #[derive(Default)]
 pub struct Action {
@@ -41,7 +50,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
                         .size(scaled(12.0))
                         .color(if active { TEXT } else { MUTED });
                     if ui.add(egui::Button::new(label).frame(false)).clicked() {
-                        state.active_tab = Some(tab.id);
+                        state.activate_tab(tab.id);
                     }
                     if ui
                         .add(
@@ -227,7 +236,11 @@ fn terminal_for(
 
     let (cursor_row, cursor_col) = screen.cursor_position();
     let time = ui.ctx().input(|input| input.time);
-    if (time * 1.6) as i64 % 2 == 0 && cursor_row < rows && cursor_col < cols {
+    let remote_hidden = screen.hide_cursor();
+    if host.status == HostStatus::Connected && !remote_hidden {
+        ui.ctx().request_repaint_after(CURSOR_REPAINT_INTERVAL);
+    }
+    if cursor_visible(host.status, remote_hidden, time) && cursor_row < rows && cursor_col < cols {
         let center = pos2(
             inner.left() + (cursor_col as f32 + 0.5) * cell_w,
             inner.top() + (cursor_row as f32 + 0.5) * cell_h,
@@ -394,8 +407,8 @@ fn empty_state(ui: &mut egui::Ui, lang: crate::i18n::Language) {
         rect.center() + vec2(0.0, 14.0),
         Align2::CENTER_CENTER,
         lang.text(
-            "从左侧选择一台主机开始会话",
-            "Select a host on the left to start a session",
+            "双击左侧主机发起 SSH 连接",
+            "Double-click a host on the left to start a session",
         ),
         FontId::proportional(scaled(13.0)),
         MUTED,
@@ -404,8 +417,8 @@ fn empty_state(ui: &mut egui::Ui, lang: crate::i18n::Language) {
         rect.center() + vec2(0.0, 40.0),
         Align2::CENTER_CENTER,
         lang.text(
-            "Ctrl+N 新建主机   ·   点击终端后可直接输入",
-            "Ctrl+N new host   ·   Click the terminal to type",
+            "单击主机查看会话面板   ·   Ctrl+N 新建主机",
+            "Click a host for the session panel   ·   Ctrl+N new host",
         ),
         FontId::proportional(scaled(10.5)),
         FAINT,
@@ -428,5 +441,23 @@ mod tests {
         let mut bytes = Vec::new();
         encode_event(&egui::Event::Paste("ls -la".into()), &mut bytes);
         assert_eq!(bytes, b"ls -la");
+    }
+
+    #[test]
+    fn cursor_blinks_only_while_connected_and_visible() {
+        let even = 0.0;
+        let odd = 0.7;
+        assert!(cursor_visible(HostStatus::Connected, false, even));
+        assert!(!cursor_visible(HostStatus::Connected, false, odd));
+        for status in [
+            HostStatus::Connecting,
+            HostStatus::Disconnected,
+            HostStatus::Error,
+        ] {
+            assert!(!cursor_visible(status, false, even));
+            assert!(!cursor_visible(status, false, odd));
+        }
+        assert!(!cursor_visible(HostStatus::Connected, true, even));
+        assert!(!cursor_visible(HostStatus::Connected, true, odd));
     }
 }

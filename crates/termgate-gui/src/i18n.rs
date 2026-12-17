@@ -110,6 +110,21 @@ pub fn backend_error(lang: Language, message: &str) -> String {
         ("操作已取消", "Operation cancelled"),
         ("本地端口无效", "Invalid local port"),
         ("连接超时", "Connection timed out"),
+        ("更新操作已取消", "Update cancelled"),
+        ("更新请求失败: ", "Update request failed: "),
+        ("解析更新信息失败: ", "Failed to parse update info: "),
+        ("无法解析版本号: ", "Invalid version: "),
+        (
+            "当前平台没有可用的安装包",
+            "No installer package for this platform",
+        ),
+        (
+            "校验文件缺失或不包含 ",
+            "Checksum file missing or has no entry for ",
+        ),
+        ("SHA-256 校验失败", "SHA-256 checksum verification failed"),
+        ("更新地址必须使用 HTTPS", "Update URL must use HTTPS"),
+        ("文件操作失败: ", "File operation failed: "),
     ] {
         if let Some(rest) = message.strip_prefix(zh) {
             return format!("{en}{rest}");
