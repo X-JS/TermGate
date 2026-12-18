@@ -13,7 +13,7 @@ use crate::i18n::host_status_label;
 use crate::mock::LogLevel;
 use crate::state::{
     AppState, SftpConnectionState, SftpDirCache, SftpDirState, SftpOpTarget, SftpRequestKind,
-    SftpRequestRoute, UiSettings, status_color,
+    SftpRequestRoute, TransferKind, TransferStatus, UiSettings, status_color,
 };
 use crate::theme::*;
 use crate::views;
@@ -1061,19 +1061,16 @@ impl TermGateApp {
                     summary,
                 } => {
                     let upload_target = self.state.sftp_upload_targets.remove(&transfer_id);
-                    let host_id = self
+                    let Some(transfer_index) = self
                         .state
                         .sftp_transfers
                         .iter()
-                        .find(|transfer| transfer.id == transfer_id)
-                        .map(|transfer| transfer.host_id);
-                    let file = self
-                        .state
-                        .sftp_transfers
-                        .iter()
-                        .find(|transfer| transfer.id == transfer_id)
-                        .map(|transfer| transfer.file.clone())
-                        .unwrap_or_default();
+                        .position(|transfer| transfer.id == transfer_id)
+                    else {
+                        continue;
+                    };
+                    let host_id = Some(self.state.sftp_transfers[transfer_index].host_id);
+                    let file = self.state.sftp_transfers[transfer_index].file.clone();
                     let error = error.map(|error| crate::i18n::backend_error(lang, &error));
                     let failed = summary
                         .as_ref()
@@ -1084,16 +1081,11 @@ impl TermGateApp {
                     let transfer_error = error
                         .clone()
                         .or_else(|| (!failed.is_empty()).then(|| failed.join("; ")));
-                    if let Some(transfer) = self
-                        .state
-                        .sftp_transfers
-                        .iter_mut()
-                        .find(|transfer| transfer.id == transfer_id)
-                    {
+                    if let Some(transfer) = self.state.sftp_transfers.get_mut(transfer_index) {
                         transfer.status = if transfer_error.is_some() {
-                            crate::state::TransferStatus::Failed
+                            TransferStatus::Failed
                         } else {
-                            crate::state::TransferStatus::Done
+                            TransferStatus::Done
                         };
                         transfer.error = transfer_error;
                     }
@@ -1676,8 +1668,7 @@ impl TermGateApp {
             let state = self.state.sftp_host_state_mut(host_id);
             state.path_input = path;
             state.selected = None;
-            state.confirm_delete = None;
-            state.name.clear();
+            state.dialog = None;
             return;
         }
         self.clear_sftp_expansion(host_id);
@@ -1807,7 +1798,10 @@ impl TermGateApp {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| remote.clone());
-                let transfer_id = self.state.add_transfer(file, host.id);
+                let transfer_id =
+                    self.state
+                        .add_transfer(TransferKind::Upload, file, host.id, local.clone());
+                self.state.transfer_list_open = true;
                 self.state
                     .sftp_upload_targets
                     .insert(transfer_id, (host.id, remote.clone()));
@@ -1825,7 +1819,13 @@ impl TermGateApp {
                 if !self.state.sftp_is_connected(host.id) {
                     return;
                 }
-                let transfer_id = self.state.add_transfer(remote.clone(), host.id);
+                let transfer_id = self.state.add_transfer(
+                    TransferKind::Download,
+                    remote.clone(),
+                    host.id,
+                    local.clone(),
+                );
+                self.state.transfer_list_open = true;
                 self.core.send(Command::SftpDownload {
                     transfer_id,
                     host,
@@ -2094,6 +2094,22 @@ impl TermGateApp {
                             }
                             self.settings_open = true;
                         }
+                        let transfers_open = self.state.transfer_list_open;
+                        let transfers_text =
+                            RichText::new(lang.text("传输列表", "Transfers")).size(scaled(11.5));
+                        let mut transfers_button = egui::Button::new(transfers_text);
+                        if transfers_open {
+                            transfers_button = transfers_button.fill(ui_accent_soft());
+                        }
+                        if ui
+                            .add_sized([scaled(84.0), scaled(30.0)], transfers_button)
+                            .on_hover_text(
+                                lang.text("查看上传与下载记录", "View upload and download history"),
+                            )
+                            .clicked()
+                        {
+                            self.state.transfer_list_open = !transfers_open;
+                        }
                         if ui
                             .add_sized(
                                 [scaled(84.0), scaled(30.0)],
@@ -2284,6 +2300,331 @@ impl TermGateApp {
                     ));
                 }
             });
+    }
+
+    fn transfer_sidebar(&mut self, ctx: &egui::Context, allow_outside_close: bool) {
+        if !self.state.transfer_list_open {
+            return;
+        }
+        let lang = self.state.settings.language;
+        let transfers = self.state.sftp_transfers.clone();
+        let hosts = self.state.hosts.clone();
+        let screen = ctx.input(|input| input.content_rect());
+        let width = scaled(380.0).min((screen.width() - 24.0).max(240.0));
+        let mut close = false;
+        let mut clear_all = false;
+        let mut delete_id = None;
+        let mut open_path: Option<PathBuf> = None;
+
+        let sidebar = egui::Area::new(egui::Id::unique("transfer-list-sidebar"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::RIGHT_TOP, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                Frame::default()
+                    .fill(ui_panel())
+                    .stroke(Stroke::new(1.0, ui_border()))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.set_min_height((screen.height() - 20.0).max(120.0));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.text("传输列表", "Transfers"))
+                                    .size(scaled(12.5))
+                                    .strong()
+                                    .color(ui_text()),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("»")
+                                                    .size(scaled(14.0))
+                                                    .color(ui_faint()),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text(
+                                            lang.text("关闭传输列表", "Close transfer list"),
+                                        )
+                                        .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                    if !transfers.is_empty()
+                                        && ui
+                                            .button(
+                                                RichText::new(lang.text("清除全部", "Clear all"))
+                                                    .size(scaled(9.5))
+                                                    .color(ui_red()),
+                                            )
+                                            .clicked()
+                                    {
+                                        clear_all = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+
+                        if transfers.is_empty() {
+                            ui.add_space(28.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(lang.text(
+                                        "暂无上传或下载记录",
+                                        "No upload or download history yet",
+                                    ))
+                                    .size(scaled(11.0))
+                                    .color(ui_faint()),
+                                );
+                            });
+                            return;
+                        }
+
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height((screen.height() - 90.0).max(160.0))
+                            .show(ui, |ui| {
+                                for transfer in transfers.iter().rev() {
+                                    let host_alias = hosts
+                                        .iter()
+                                        .find(|host| host.id == transfer.host_id)
+                                        .map(|host| host.alias.clone())
+                                        .unwrap_or_default();
+                                    Frame::default()
+                                        .fill(ui_panel_2())
+                                        .stroke(Stroke::new(1.0, ui_border()))
+                                        .corner_radius(6.0)
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .outer_margin(Margin::symmetric(0, 3))
+                                        .show(ui, |ui| {
+                                            let (arrow, kind_label, arrow_color) = match transfer
+                                                .kind
+                                            {
+                                                TransferKind::Upload => {
+                                                    ("↑", lang.text("上传", "Upload"), ui_yellow())
+                                                }
+                                                TransferKind::Download => (
+                                                    "↓",
+                                                    lang.text("下载", "Download"),
+                                                    ui_accent(),
+                                                ),
+                                            };
+                                            ui.horizontal(|ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let (status_text, status_color) =
+                                                            match transfer.status {
+                                                                TransferStatus::Running => {
+                                                                    let percent =
+                                                                        if transfer.total > 0 {
+                                                                            ((transfer.transferred
+                                                                                as f64
+                                                                                / transfer.total
+                                                                                    as f64)
+                                                                                * 100.0)
+                                                                                .clamp(0.0, 100.0)
+                                                                                .floor()
+                                                                                as u32
+                                                                        } else {
+                                                                            0
+                                                                        };
+                                                                    (
+                                                                        format!("{percent}%"),
+                                                                        ui_accent(),
+                                                                    )
+                                                                }
+                                                                TransferStatus::Done => {
+                                                                    let text = match transfer.kind {
+                                                                        TransferKind::Upload => {
+                                                                            lang.text(
+                                                                                "上传成功",
+                                                                                "Upload complete",
+                                                                            )
+                                                                        }
+                                                                        TransferKind::Download => {
+                                                                            lang.text(
+                                                                                "下载成功",
+                                                                                "Download complete",
+                                                                            )
+                                                                        }
+                                                                    };
+                                                                    (text.to_owned(), ui_green())
+                                                                }
+                                                                TransferStatus::Failed => {
+                                                                    let text = match transfer.kind {
+                                                                        TransferKind::Upload => {
+                                                                            lang.text(
+                                                                                "上传失败",
+                                                                                "Upload failed",
+                                                                            )
+                                                                        }
+                                                                        TransferKind::Download => {
+                                                                            lang.text(
+                                                                                "下载失败",
+                                                                                "Download failed",
+                                                                            )
+                                                                        }
+                                                                    };
+                                                                    (text.to_owned(), ui_red())
+                                                                }
+                                                            };
+                                                        ui.label(
+                                                            RichText::new(status_text)
+                                                                .size(scaled(9.5))
+                                                                .color(status_color),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(arrow)
+                                                                        .size(scaled(12.0))
+                                                                        .color(arrow_color),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(kind_label)
+                                                                        .size(scaled(9.0))
+                                                                        .color(ui_faint()),
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(
+                                                                            transfer.display_name(),
+                                                                        )
+                                                                        .size(scaled(11.0))
+                                                                        .strong()
+                                                                        .color(ui_text()),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.horizontal(|ui| {
+                                                if !host_alias.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(format!("{host_alias} ·"))
+                                                            .size(scaled(9.5))
+                                                            .color(ui_muted()),
+                                                    );
+                                                }
+                                                let location =
+                                                    transfer.local_path.display().to_string();
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(location.clone())
+                                                            .size(scaled(9.5))
+                                                            .color(ui_faint()),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(location);
+                                            });
+                                            if let Some(error) = &transfer.error {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(error.as_str())
+                                                            .size(scaled(9.5))
+                                                            .color(ui_red()),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(error);
+                                            }
+                                            ui.horizontal(|ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui
+                                                            .button(
+                                                                RichText::new(
+                                                                    lang.text("删除", "Delete"),
+                                                                )
+                                                                .size(scaled(9.5))
+                                                                .color(ui_red()),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            delete_id = Some(transfer.id);
+                                                        }
+                                                        if ui
+                                                            .button(
+                                                                RichText::new(lang.text(
+                                                                    "打开位置",
+                                                                    "Open location",
+                                                                ))
+                                                                .size(scaled(9.5)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            open_path =
+                                                                Some(transfer.local_path.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                }
+                            });
+                    });
+            });
+
+        if allow_outside_close
+            && ctx.input(|input| {
+                input.pointer.any_click()
+                    && input
+                        .pointer
+                        .interact_pos()
+                        .is_some_and(|pos| !sidebar.response.rect.contains(pos))
+            })
+        {
+            close = true;
+        }
+        if close {
+            self.state.transfer_list_open = false;
+        }
+        if clear_all {
+            for transfer in self.state.clear_transfers() {
+                if transfer.status == TransferStatus::Running {
+                    self.core.send(Command::SftpCancel {
+                        transfer_id: transfer.id,
+                    });
+                }
+                if transfer.kind == TransferKind::Upload {
+                    self.state.sftp_upload_targets.remove(&transfer.id);
+                }
+            }
+        }
+        if let Some(id) = delete_id {
+            let running =
+                self.state.sftp_transfers.iter().any(|transfer| {
+                    transfer.id == id && transfer.status == TransferStatus::Running
+                });
+            if running {
+                self.core.send(Command::SftpCancel { transfer_id: id });
+            }
+            if let Some(removed) = self.state.remove_transfer(id)
+                && removed.kind == TransferKind::Upload
+            {
+                self.state.sftp_upload_targets.remove(&id);
+            }
+        }
+        if let Some(path) = open_path {
+            reveal_in_explorer(&path);
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -2895,6 +3236,49 @@ fn human_update_size(bytes: u64) -> String {
     }
 }
 
+fn reveal_in_explorer(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if path.is_dir() {
+            let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+        } else if path.is_file() {
+            let mut command = std::process::Command::new("explorer.exe");
+            command.raw_arg(format!("/select,\"{}\"", path.display()));
+            let _ = command.spawn();
+        } else if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
+        {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(parent)
+                .spawn();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(path)
+        };
+        let _ = std::process::Command::new("open").arg(target).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(path)
+        };
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
 fn open_update_artifact(path: &Path) {
     #[cfg(target_os = "macos")]
     {
@@ -3041,6 +3425,7 @@ impl eframe::App for TermGateApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let transfer_list_was_open = self.state.transfer_list_open;
 
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::N)) {
             self.host_form = Some(views::host_form::HostForm::new(self.state.groups.clone()));
@@ -3055,6 +3440,7 @@ impl eframe::App for TermGateApp {
         self.left_panel(ui);
         self.right_panel(ui, &ctx);
         self.central(ui);
+        self.transfer_sidebar(&ctx, transfer_list_was_open);
         self.dialogs(&ctx);
     }
 

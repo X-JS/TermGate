@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use termgate_core::model::Host;
@@ -8,7 +9,7 @@ use termgate_gui::i18n::{Language, UNGROUPED};
 use termgate_gui::mock::LogLevel;
 use termgate_gui::state::{
     AppState, SFTP_CACHE_TTL, SftpConnectionState, SftpDirCache, SftpDirState, SftpRequestKind,
-    SftpRequestRoute, path_within, sftp_parent_path,
+    SftpRequestRoute, TransferKind, path_within, sftp_parent_path,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -293,9 +294,44 @@ fn log_host_for_unknown_host_keeps_id_and_empty_alias() {
 #[test]
 fn sftp_transfer_records_host_id() {
     let mut state = AppState::demo();
-    let id = state.add_transfer("file.txt".into(), 2);
+    let id = state.add_transfer(
+        TransferKind::Download,
+        "/srv/file.txt".into(),
+        2,
+        "/tmp/file.txt".into(),
+    );
     let transfer = state.sftp_transfers.iter().find(|t| t.id == id).unwrap();
     assert_eq!(transfer.host_id, 2);
+    assert_eq!(transfer.kind, TransferKind::Download);
+    assert_eq!(transfer.display_name(), "file.txt");
+    assert_eq!(transfer.local_path, PathBuf::from("/tmp/file.txt"));
+}
+
+#[test]
+fn transfer_records_can_be_removed_individually_and_cleared() {
+    let mut state = AppState::demo();
+    let first = state.add_transfer(
+        TransferKind::Upload,
+        "a.txt".into(),
+        1,
+        PathBuf::from("C:/tmp/a.txt"),
+    );
+    let second = state.add_transfer(
+        TransferKind::Download,
+        "/srv/b.txt".into(),
+        1,
+        PathBuf::from("C:/tmp/b.txt"),
+    );
+    let removed = state.remove_transfer(first).unwrap();
+    assert_eq!(removed.id, first);
+    assert!(state.remove_transfer(first).is_none());
+    assert_eq!(state.sftp_transfers.len(), 1);
+    assert_eq!(state.sftp_transfers[0].id, second);
+
+    let cleared = state.clear_transfers();
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0].id, second);
+    assert!(state.sftp_transfers.is_empty());
 }
 
 #[test]

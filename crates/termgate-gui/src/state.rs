@@ -88,6 +88,12 @@ impl Default for TunnelDraft {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferKind {
+    Upload,
+    Download,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferStatus {
     Running,
     Done,
@@ -98,11 +104,32 @@ pub enum TransferStatus {
 pub struct SftpTransfer {
     pub id: u64,
     pub host_id: HostId,
+    pub kind: TransferKind,
     pub file: String,
+    pub local_path: PathBuf,
     pub transferred: u64,
     pub total: u64,
     pub status: TransferStatus,
     pub error: Option<String>,
+}
+
+impl SftpTransfer {
+    /// Root display name chosen by the user (local file/folder name).
+    pub fn display_name(&self) -> String {
+        if let Some(name) = self.local_path.file_name() {
+            return name.to_string_lossy().into_owned();
+        }
+        let trimmed = self.file.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            self.file.clone()
+        } else {
+            trimmed
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(trimmed)
+                .to_owned()
+        }
+    }
 }
 
 pub const SFTP_CACHE_TTL: f64 = 60.0;
@@ -135,6 +162,13 @@ pub enum SftpConnectionState {
     Connected,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SftpDialog {
+    NewFolder { name: String },
+    Rename { path: String, name: String },
+    Delete { path: String, is_dir: bool },
+}
+
 #[derive(Clone, Debug)]
 pub struct SftpHostState {
     pub connection: SftpConnectionState,
@@ -146,8 +180,7 @@ pub struct SftpHostState {
     pub selected: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
-    pub name: String,
-    pub confirm_delete: Option<(String, bool)>,
+    pub dialog: Option<SftpDialog>,
     pub back: Vec<String>,
     pub forward: Vec<String>,
 }
@@ -162,8 +195,7 @@ impl Default for SftpHostState {
             selected: None,
             loading: false,
             error: None,
-            name: String::new(),
-            confirm_delete: None,
+            dialog: None,
             back: Vec::new(),
             forward: Vec::new(),
         }
@@ -264,6 +296,7 @@ pub struct AppState {
     pub sftp_upload_targets: HashMap<u64, (HostId, String)>,
     pub sftp_transfers: Vec<SftpTransfer>,
     pub sftp_transfer_seq: u64,
+    pub transfer_list_open: bool,
     pub update_request_seq: u64,
     pub last_update_check: i64,
     pub cached_update_release: Option<UpdateRelease>,
@@ -622,6 +655,7 @@ impl AppState {
             sftp_upload_targets: HashMap::new(),
             sftp_transfers: Vec::new(),
             sftp_transfer_seq: 0,
+            transfer_list_open: false,
             update_request_seq: 0,
             last_update_check: 0,
             cached_update_release: None,
@@ -870,8 +904,7 @@ impl AppState {
         }
         state.path_input = path;
         state.selected = None;
-        state.confirm_delete = None;
-        state.name.clear();
+        state.dialog = None;
     }
 
     pub fn sftp_go_back(&mut self, host_id: HostId) -> Option<String> {
@@ -881,8 +914,7 @@ impl AppState {
         state.path = target.clone();
         state.path_input = target.clone();
         state.selected = None;
-        state.confirm_delete = None;
-        state.name.clear();
+        state.dialog = None;
         Some(target)
     }
 
@@ -893,8 +925,7 @@ impl AppState {
         state.path = target.clone();
         state.path_input = target.clone();
         state.selected = None;
-        state.confirm_delete = None;
-        state.name.clear();
+        state.dialog = None;
         Some(target)
     }
 
@@ -1164,18 +1195,35 @@ impl AppState {
         self.sftp_transfer_seq
     }
 
-    pub fn add_transfer(&mut self, file: String, host_id: HostId) -> u64 {
+    pub fn add_transfer(
+        &mut self,
+        kind: TransferKind,
+        file: String,
+        host_id: HostId,
+        local_path: PathBuf,
+    ) -> u64 {
         let id = self.next_transfer_id();
         self.sftp_transfers.push(SftpTransfer {
             id,
             host_id,
+            kind,
             file,
+            local_path,
             transferred: 0,
             total: 0,
             status: TransferStatus::Running,
             error: None,
         });
         id
+    }
+
+    pub fn remove_transfer(&mut self, id: u64) -> Option<SftpTransfer> {
+        let index = self.sftp_transfers.iter().position(|t| t.id == id)?;
+        Some(self.sftp_transfers.remove(index))
+    }
+
+    pub fn clear_transfers(&mut self) -> Vec<SftpTransfer> {
+        std::mem::take(&mut self.sftp_transfers)
     }
 
     pub fn active_host_tunnels(&self) -> Vec<&Tunnel> {
