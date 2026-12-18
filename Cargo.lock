@@ -4659,7 +4659,7 @@ dependencies = [
 
 [[package]]
 name = "termgate"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "eframe",
  "termgate-gui",
@@ -4668,7 +4668,7 @@ dependencies = [
 
 [[package]]
 name = "termgate-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4697,7 +4697,7 @@ dependencies = [
 
 [[package]]
 name = "termgate-gui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "directories",

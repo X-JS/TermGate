@@ -6,7 +6,7 @@ use termgate_core::sftp::RemoteEntry;
 
 use crate::i18n::{Language, auth_label, group_label, host_status_label, tunnel_status_label};
 use crate::mock::{LogEntry, LogLevel};
-use crate::state::{AppState, RightTab, SftpDirState, TransferStatus, sftp_parent_path};
+use crate::state::{AppState, RightTab, SftpDialog, SftpDirState, sftp_parent_path};
 use crate::theme::*;
 
 #[derive(Default)]
@@ -103,6 +103,10 @@ enum ToolbarIcon {
     Forward,
     Up,
     Refresh,
+    UploadFile,
+    UploadFolder,
+    NewFolder,
+    Disconnect,
 }
 
 fn toolbar_icon_button(
@@ -127,77 +131,54 @@ fn toolbar_icon_button(
     } else {
         ui_muted()
     };
-    let stroke = egui::Stroke::new(1.6, color);
+    paint_toolbar_icon(ui.painter(), icon, rect.center(), color, 1.6);
+    response.on_hover_text(tooltip)
+}
+
+fn circle_icon_button(
+    ui: &mut egui::Ui,
+    icon: ToolbarIcon,
+    tooltip: &str,
+    idle_color: egui::Color32,
+    hover_color: egui::Color32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::click());
     let center = rect.center();
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().circle_filled(center, 10.5, ui_panel_2());
+    }
+    let color = if hovered { hover_color } else { idle_color };
+    ui.painter()
+        .circle_stroke(center, 10.5, egui::Stroke::new(1.2, color));
+    paint_toolbar_icon(ui.painter(), icon, center, color, 1.4);
+    response.on_hover_text(tooltip)
+}
+
+fn paint_toolbar_icon(
+    painter: &egui::Painter,
+    icon: ToolbarIcon,
+    center: egui::Pos2,
+    color: egui::Color32,
+    width: f32,
+) {
+    let stroke = egui::Stroke::new(width, color);
+    let p = |dx: f32, dy: f32| egui::pos2(center.x + dx, center.y + dy);
     match icon {
         ToolbarIcon::Back => {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x + 5.0, center.y),
-                    egui::pos2(center.x - 5.0, center.y),
-                ],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x - 5.0, center.y),
-                    egui::pos2(center.x - 1.0, center.y - 4.0),
-                ],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x - 5.0, center.y),
-                    egui::pos2(center.x - 1.0, center.y + 4.0),
-                ],
-                stroke,
-            );
+            painter.line_segment([p(5.0, 0.0), p(-5.0, 0.0)], stroke);
+            painter.line_segment([p(-5.0, 0.0), p(-1.0, -4.0)], stroke);
+            painter.line_segment([p(-5.0, 0.0), p(-1.0, 4.0)], stroke);
         }
         ToolbarIcon::Forward => {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x - 5.0, center.y),
-                    egui::pos2(center.x + 5.0, center.y),
-                ],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x + 5.0, center.y),
-                    egui::pos2(center.x + 1.0, center.y - 4.0),
-                ],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x + 5.0, center.y),
-                    egui::pos2(center.x + 1.0, center.y + 4.0),
-                ],
-                stroke,
-            );
+            painter.line_segment([p(-5.0, 0.0), p(5.0, 0.0)], stroke);
+            painter.line_segment([p(5.0, 0.0), p(1.0, -4.0)], stroke);
+            painter.line_segment([p(5.0, 0.0), p(1.0, 4.0)], stroke);
         }
         ToolbarIcon::Up => {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x, center.y + 5.5),
-                    egui::pos2(center.x, center.y - 5.5),
-                ],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x, center.y - 5.5),
-                    egui::pos2(center.x - 4.0, center.y - 1.5),
-                ],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x, center.y - 5.5),
-                    egui::pos2(center.x + 4.0, center.y - 1.5),
-                ],
-                stroke,
-            );
+            painter.line_segment([p(0.0, 5.5), p(0.0, -5.5)], stroke);
+            painter.line_segment([p(0.0, -5.5), p(-4.0, -1.5)], stroke);
+            painter.line_segment([p(0.0, -5.5), p(4.0, -1.5)], stroke);
         }
         ToolbarIcon::Refresh => {
             let radius = 5.5;
@@ -209,21 +190,80 @@ fn toolbar_icon_button(
                     center + vec2(angle.cos(), angle.sin()) * radius
                 })
                 .collect();
-            ui.painter().add(egui::Shape::line(points, stroke));
+            painter.add(egui::Shape::line(points, stroke));
             let end = start + sweep;
             let radial = vec2(end.cos(), end.sin());
             let tangent = vec2(-end.sin(), end.cos());
             let base = center + radial * radius;
             let tip = base + tangent * 4.0;
             let half_base = radial * 3.6;
-            ui.painter().add(egui::Shape::convex_polygon(
+            painter.add(egui::Shape::convex_polygon(
                 vec![tip, base + half_base, base - half_base],
                 color,
                 egui::Stroke::NONE,
             ));
         }
+        ToolbarIcon::UploadFile => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    p(-3.2, -5.2),
+                    p(1.2, -5.2),
+                    p(3.2, -3.2),
+                    p(3.2, 5.2),
+                    p(-3.2, 5.2),
+                ],
+                stroke,
+            ));
+            painter.line_segment([p(1.2, -5.2), p(1.2, -3.2)], stroke);
+            painter.line_segment([p(1.2, -3.2), p(3.2, -3.2)], stroke);
+            painter.line_segment([p(0.0, 3.0), p(0.0, -0.8)], stroke);
+            painter.line_segment([p(0.0, -0.8), p(-2.0, 1.2)], stroke);
+            painter.line_segment([p(0.0, -0.8), p(2.0, 1.2)], stroke);
+        }
+        ToolbarIcon::UploadFolder => {
+            paint_folder_outline(painter, &p, stroke);
+            painter.line_segment([p(0.0, 3.4), p(0.0, -0.2)], stroke);
+            painter.line_segment([p(0.0, -0.2), p(-1.8, 1.6)], stroke);
+            painter.line_segment([p(0.0, -0.2), p(1.8, 1.6)], stroke);
+        }
+        ToolbarIcon::NewFolder => {
+            paint_folder_outline(painter, &p, stroke);
+            painter.line_segment([p(-2.0, 1.5), p(2.0, 1.5)], stroke);
+            painter.line_segment([p(0.0, -0.5), p(0.0, 3.5)], stroke);
+        }
+        ToolbarIcon::Disconnect => {
+            let radius = 5.2;
+            let gap = 0.65_f32;
+            let start = -std::f32::consts::FRAC_PI_2 + gap;
+            let end = -std::f32::consts::FRAC_PI_2 - gap + std::f32::consts::TAU;
+            let points: Vec<egui::Pos2> = (0..=32)
+                .map(|index| {
+                    let angle = start + (end - start) * (index as f32 / 32.0);
+                    center + vec2(angle.cos(), angle.sin()) * radius
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, stroke));
+            painter.line_segment([p(0.0, -5.8), p(0.0, -0.4)], stroke);
+        }
     }
-    response.on_hover_text(tooltip)
+}
+
+fn paint_folder_outline(
+    painter: &egui::Painter,
+    p: &impl Fn(f32, f32) -> egui::Pos2,
+    stroke: egui::Stroke,
+) {
+    painter.add(egui::Shape::closed_line(
+        vec![
+            p(-5.2, 4.6),
+            p(5.2, 4.6),
+            p(5.2, -1.2),
+            p(-1.4, -1.2),
+            p(-2.4, -2.8),
+            p(-5.2, -2.8),
+        ],
+        stroke,
+    ));
 }
 
 fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &mut Action) {
@@ -303,8 +343,7 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
     let mut selected = snapshot.selected.clone();
     let loading = snapshot.loading;
     let error = snapshot.error.clone();
-    let mut name = snapshot.name.clone();
-    let mut confirm_delete = snapshot.confirm_delete.clone();
+    let mut dialog = snapshot.dialog.clone();
     let can_back = !snapshot.back.is_empty();
     let can_forward = !snapshot.forward.is_empty();
 
@@ -428,58 +467,56 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        if ui
-            .button(RichText::new(lang.text("上传文件", "Upload file")).size(scaled(10.5)))
-            .clicked()
+        if circle_icon_button(
+            ui,
+            ToolbarIcon::UploadFile,
+            lang.text("上传文件", "Upload file"),
+            ui_muted(),
+            ui_text(),
+        )
+        .clicked()
             && let Some(local) = rfd::FileDialog::new().pick_file()
             && let Some(file_name) = local.file_name()
         {
             let remote = join_remote(&path, &file_name.to_string_lossy());
             action.sftp = Some(SftpAction::Upload { local, remote });
         }
-        if ui
-            .button(RichText::new(lang.text("上传目录", "Upload folder")).size(scaled(10.5)))
-            .clicked()
+        if circle_icon_button(
+            ui,
+            ToolbarIcon::UploadFolder,
+            lang.text("上传目录", "Upload folder"),
+            ui_muted(),
+            ui_text(),
+        )
+        .clicked()
             && let Some(local) = rfd::FileDialog::new().pick_folder()
             && let Some(file_name) = local.file_name()
         {
             let remote = join_remote(&path, &file_name.to_string_lossy());
             action.sftp = Some(SftpAction::Upload { local, remote });
         }
-        if ui
-            .button(RichText::new(lang.text("下载", "Download")).size(scaled(10.5)))
-            .clicked()
-            && let Some(selected_path) = selected.clone()
-            && let Some(entry) = state.sftp_entry_by_path(host_id, &selected_path)
+        if circle_icon_button(
+            ui,
+            ToolbarIcon::NewFolder,
+            lang.text("新建目录", "New folder"),
+            ui_muted(),
+            ui_text(),
+        )
+        .clicked()
         {
-            if entry.is_dir {
-                if let Some(parent) = rfd::FileDialog::new().pick_folder() {
-                    let local = parent.join(&entry.name);
-                    action.sftp = Some(SftpAction::Download {
-                        remote: selected_path,
-                        local,
-                    });
-                }
-            } else if let Some(file_name) = selected_path.rsplit('/').next()
-                && let Some(local) = rfd::FileDialog::new().set_file_name(file_name).save_file()
-            {
-                action.sftp = Some(SftpAction::Download {
-                    remote: selected_path,
-                    local,
-                });
-            }
+            dialog = Some(SftpDialog::NewFolder {
+                name: String::new(),
+            });
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .button(
-                    RichText::new(lang.text("断开连接", "Disconnect"))
-                        .size(scaled(10.5))
-                        .color(ui_red()),
-                )
-                .on_hover_text(
-                    lang.text("关闭该主机的 SFTP 会话", "Close this host's SFTP session"),
-                )
-                .clicked()
+            if circle_icon_button(
+                ui,
+                ToolbarIcon::Disconnect,
+                lang.text("关闭该主机的 SFTP 会话", "Close this host's SFTP session"),
+                ui_red(),
+                ui_red(),
+            )
+            .clicked()
             {
                 action.sftp = Some(SftpAction::Disconnect);
             }
@@ -487,81 +524,6 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
     });
 
     ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut name)
-                .hint_text(lang.text("名称", "Name"))
-                .desired_width(100.0),
-        );
-        if ui
-            .button(RichText::new(lang.text("新建目录", "New folder")).size(scaled(10.5)))
-            .clicked()
-            && !name.trim().is_empty()
-        {
-            action.sftp = Some(SftpAction::Mkdir(join_remote(&path, name.trim())));
-            name.clear();
-        }
-        if ui
-            .button(RichText::new(lang.text("重命名", "Rename")).size(scaled(10.5)))
-            .clicked()
-            && let Some(selected_path) = selected.clone()
-            && !name.trim().is_empty()
-        {
-            let parent = sftp_parent_path(&selected_path);
-            action.sftp = Some(SftpAction::Rename {
-                old: selected_path,
-                new: join_remote(&parent, name.trim()),
-            });
-            name.clear();
-        }
-        if ui
-            .button(
-                RichText::new(lang.text("删除", "Delete"))
-                    .size(scaled(10.5))
-                    .color(ui_red()),
-            )
-            .clicked()
-            && let Some(selected_path) = selected.clone()
-            && let Some(entry) = state.sftp_entry_by_path(host_id, &selected_path)
-        {
-            confirm_delete = Some((selected_path, entry.is_dir));
-        }
-    });
-
-    if let Some((path_to_delete, is_dir)) = confirm_delete.clone() {
-        ui.horizontal(|ui| {
-            let file_name = path_to_delete.rsplit('/').next().unwrap_or(&path_to_delete);
-            ui.label(
-                RichText::new(if lang.is_zh() {
-                    format!("确认删除 {file_name}？")
-                } else {
-                    format!("Delete {file_name}?")
-                })
-                .size(scaled(10.0))
-                .color(ui_yellow()),
-            );
-            if ui
-                .button(
-                    RichText::new(lang.text("确认", "Confirm"))
-                        .size(scaled(10.0))
-                        .color(ui_red()),
-                )
-                .clicked()
-            {
-                action.sftp = Some(SftpAction::Delete {
-                    path: path_to_delete,
-                    is_dir,
-                });
-                confirm_delete = None;
-            }
-            if ui
-                .button(RichText::new(lang.text("取消", "Cancel")).size(scaled(10.0)))
-                .clicked()
-            {
-                confirm_delete = None;
-            }
-        });
-    }
 
     if loading {
         ui.horizontal(|ui| {
@@ -577,92 +539,26 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
         ui.label(RichText::new(error).size(scaled(10.0)).color(ui_red()));
     }
 
-    let host_transfers: Vec<_> = state
-        .sftp_transfers
-        .iter()
-        .filter(|transfer| transfer.host_id == host_id)
-        .collect();
-    if !host_transfers.is_empty() {
-        ui.add_space(4.0);
-        ui.separator();
-        for transfer in host_transfers {
-            let fraction = if transfer.total > 0 {
-                transfer.transferred as f32 / transfer.total as f32
-            } else {
-                0.0
-            };
-            ui.horizontal(|ui| {
-                let name = transfer
-                    .file
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(&transfer.file);
-                ui.label(RichText::new(name).size(scaled(9.5)).color(ui_muted()));
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_width(130.0)
-                        .show_percentage(),
-                );
-                match transfer.status {
-                    TransferStatus::Running => {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(lang.text("取消", "Cancel")).size(scaled(9.0)),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            action.sftp = Some(SftpAction::Cancel(transfer.id));
-                        }
-                    }
-                    TransferStatus::Done => {
-                        ui.label(
-                            RichText::new(lang.text("完成", "Done"))
-                                .size(scaled(9.5))
-                                .color(ui_green()),
-                        );
-                    }
-                    TransferStatus::Failed => {
-                        ui.label(
-                            RichText::new(lang.text("失败", "Failed"))
-                                .size(scaled(9.5))
-                                .color(ui_red()),
-                        );
-                    }
-                }
-            });
-        }
-    }
-
     ui.add_space(4.0);
-    egui::Grid::new("sftp-head")
-        .num_columns(3)
-        .spacing([8.0, 4.0])
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(lang.text("名称", "Name"))
-                    .size(scaled(9.5))
-                    .color(ui_faint()),
-            );
-            ui.label(
-                RichText::new(lang.text("大小", "Size"))
-                    .size(scaled(9.5))
-                    .color(ui_faint()),
-            );
-            ui.label(
-                RichText::new(lang.text("修改时间", "Modified"))
-                    .size(scaled(9.5))
-                    .color(ui_faint()),
-            );
-            ui.end_row();
+    let size_col = scaled(58.0);
+    let mtime_col = scaled(66.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(lang.text("名称", "Name"))
+                .size(scaled(9.5))
+                .color(ui_faint()),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            sftp_column_label(ui, lang.text("修改时间", "Modified"), mtime_col, ui_faint());
+            sftp_column_label(ui, lang.text("大小", "Size"), size_col, ui_faint());
         });
+    });
     ui.separator();
 
     let now = ui.ctx().input(|input| input.time);
     let mut rows = Vec::new();
     build_sftp_rows(state, host_id, &entries, 0, now, &mut rows);
+    let mut context_download: Option<(String, bool, String)> = None;
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .max_height(ui.available_height().max(80.0))
@@ -688,16 +584,8 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            ui.label(
-                                                RichText::new("—")
-                                                    .size(scaled(9.5))
-                                                    .color(ui_faint()),
-                                            );
-                                            ui.label(
-                                                RichText::new("—")
-                                                    .size(scaled(9.5))
-                                                    .color(ui_faint()),
-                                            );
+                                            sftp_column_label(ui, "—", mtime_col, ui_faint());
+                                            sftp_column_label(ui, "—", size_col, ui_faint());
                                         },
                                     );
                                     response
@@ -718,85 +606,120 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                     SftpTreeKind::Entry(entry) => {
                         let is_selected = selected.as_deref() == Some(entry.path.as_str());
                         ui.push_id(("sftp-entry", entry.path.clone()), |ui| {
-                            let response = ui
-                                .horizontal(|ui| {
-                                    let indent = depth as f32 * 14.0;
-                                    if indent > 0.0 {
-                                        ui.add_space(indent);
-                                    }
-                                    if entry.is_dir {
-                                        let icon = if expanded { "▾" } else { "▸" };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(icon).size(scaled(11.0)).color(
-                                                        if expanded {
-                                                            ui_accent()
-                                                        } else {
-                                                            ui_muted()
-                                                        },
-                                                    ),
-                                                )
-                                                .frame(false)
-                                                .min_size(vec2(16.0, 16.0)),
+                            let row_response = ui.horizontal(|ui| {
+                                let indent = depth as f32 * 14.0;
+                                if indent > 0.0 {
+                                    ui.add_space(indent);
+                                }
+                                if entry.is_dir {
+                                    let icon = if expanded { "▾" } else { "▸" };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(icon).size(scaled(11.0)).color(
+                                                    if expanded { ui_accent() } else { ui_muted() },
+                                                ),
                                             )
-                                            .on_hover_text(lang.text(
-                                                if expanded {
-                                                    "收起目录"
-                                                } else {
-                                                    "展开目录"
-                                                },
-                                                if expanded {
-                                                    "Collapse folder"
-                                                } else {
-                                                    "Expand folder"
-                                                },
-                                            ))
-                                            .clicked()
-                                        {
-                                            action.sftp = Some(SftpAction::ToggleExpand {
-                                                path: entry.path.clone(),
-                                            });
-                                        }
-                                    } else {
-                                        ui.add_space(16.0);
-                                        ui.label(
-                                            RichText::new("·").size(scaled(11.0)).color(ui_faint()),
-                                        );
+                                            .frame(false)
+                                            .min_size(vec2(16.0, 16.0)),
+                                        )
+                                        .on_hover_text(lang.text(
+                                            if expanded {
+                                                "收起目录"
+                                            } else {
+                                                "展开目录"
+                                            },
+                                            if expanded {
+                                                "Collapse folder"
+                                            } else {
+                                                "Expand folder"
+                                            },
+                                        ))
+                                        .clicked()
+                                    {
+                                        action.sftp = Some(SftpAction::ToggleExpand {
+                                            path: entry.path.clone(),
+                                        });
                                     }
-                                    let label = RichText::new(&entry.name)
-                                        .size(scaled(11.0))
-                                        .color(if entry.is_dir { ui_text() } else { ui_muted() });
-                                    let response = ui.selectable_label(is_selected, label);
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(&entry.mtime)
-                                                    .size(scaled(9.5))
-                                                    .color(ui_faint()),
-                                            );
-                                            ui.label(
-                                                RichText::new(if entry.is_dir {
-                                                    "—".to_owned()
-                                                } else {
-                                                    human_size(entry.size)
-                                                })
-                                                .size(scaled(9.5))
-                                                .color(ui_faint()),
-                                            );
-                                        },
+                                } else {
+                                    ui.add_space(16.0);
+                                    ui.label(
+                                        RichText::new("·").size(scaled(11.0)).color(ui_faint()),
                                     );
-                                    response
-                                })
-                                .inner;
+                                }
+                                let label = RichText::new(&entry.name)
+                                    .size(scaled(11.0))
+                                    .color(if entry.is_dir { ui_text() } else { ui_muted() });
+                                let response = ui.selectable_label(is_selected, label);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        sftp_column_label(ui, &entry.mtime, mtime_col, ui_faint());
+                                        let size = if entry.is_dir {
+                                            "—".to_owned()
+                                        } else {
+                                            human_size(entry.size)
+                                        };
+                                        sftp_column_label(ui, &size, size_col, ui_faint());
+                                    },
+                                );
+                                response
+                            });
+                            let response = row_response.inner;
                             if response.clicked() {
+                                selected = Some(entry.path.clone());
+                            }
+                            if row_response.response.container_secondary_clicked() {
                                 selected = Some(entry.path.clone());
                             }
                             if response.double_clicked() && entry.is_dir {
                                 action.sftp = Some(SftpAction::Navigate(entry.path.clone()));
                             }
                             response.on_hover_text(format!("{}  ·  {}", entry.mode, entry.name));
+                            row_response.response.container_context_menu(|ui| {
+                                if ui
+                                    .button(
+                                        RichText::new(lang.text("下载", "Download"))
+                                            .size(scaled(10.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    context_download = Some((
+                                        entry.path.clone(),
+                                        entry.is_dir,
+                                        entry.name.clone(),
+                                    ));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(
+                                        RichText::new(lang.text("重命名", "Rename"))
+                                            .size(scaled(10.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    dialog = Some(SftpDialog::Rename {
+                                        path: entry.path.clone(),
+                                        name: entry.name.clone(),
+                                    });
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(
+                                        RichText::new(lang.text("删除", "Delete"))
+                                            .size(scaled(10.0))
+                                            .color(ui_red()),
+                                    )
+                                    .clicked()
+                                {
+                                    dialog = Some(SftpDialog::Delete {
+                                        path: entry.path.clone(),
+                                        is_dir: entry.is_dir,
+                                    });
+                                    ui.close();
+                                }
+                            });
                         });
                     }
                     SftpTreeKind::Loading => {
@@ -825,13 +748,235 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
             }
         });
 
+    if let Some((remote_path, is_dir, entry_name)) = context_download {
+        if is_dir {
+            if let Some(parent) = rfd::FileDialog::new().pick_folder() {
+                let local = parent.join(&entry_name);
+                action.sftp = Some(SftpAction::Download {
+                    remote: remote_path,
+                    local,
+                });
+            }
+        } else if let Some(file_name) = remote_path.rsplit('/').next()
+            && let Some(local) = rfd::FileDialog::new().set_file_name(file_name).save_file()
+        {
+            action.sftp = Some(SftpAction::Download {
+                remote: remote_path,
+                local,
+            });
+        }
+    }
+
+    sftp_dialogs(ui.ctx(), lang, &path, &mut dialog, action);
+
     {
         let host_state = state.sftp_host_state_mut(host_id);
         host_state.path_input = path_input;
         host_state.selected = selected;
-        host_state.name = name;
-        host_state.confirm_delete = confirm_delete;
+        host_state.dialog = dialog;
     }
+}
+
+fn sftp_dialogs(
+    ctx: &egui::Context,
+    lang: Language,
+    current_path: &str,
+    dialog: &mut Option<SftpDialog>,
+    action: &mut Action,
+) {
+    let Some(active) = dialog.as_mut() else {
+        return;
+    };
+    let mut open = true;
+    let mut submit = false;
+    let mut cancel = false;
+    let mut pending: Option<SftpAction> = None;
+
+    match active {
+        SftpDialog::NewFolder { name } => {
+            egui::Window::new(
+                RichText::new(lang.text("新建目录", "New folder")).size(scaled(13.0)),
+            )
+            .collapsible(false)
+            .resizable(false)
+            .default_width(scaled(360.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(if lang.is_zh() {
+                        format!("在 {current_path} 下新建目录")
+                    } else {
+                        format!("Create a folder in {current_path}")
+                    })
+                    .size(scaled(11.0))
+                    .color(ui_muted()),
+                );
+                ui.add_space(6.0);
+                let response = ui.add(
+                    egui::TextEdit::singleline(name)
+                        .hint_text(lang.text("目录名称", "Folder name"))
+                        .desired_width(scaled(300.0)),
+                );
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                let ready = !name.trim().is_empty();
+                sftp_dialog_buttons(
+                    ui,
+                    lang,
+                    lang.text("创建", "Create"),
+                    ui_text(),
+                    ready,
+                    &mut submit,
+                    &mut cancel,
+                );
+            });
+            if submit && !name.trim().is_empty() {
+                pending = Some(SftpAction::Mkdir(join_remote(current_path, name.trim())));
+            }
+        }
+        SftpDialog::Rename { path, name } => {
+            let old = path.clone();
+            let old_name = old.rsplit('/').next().unwrap_or(old.as_str()).to_owned();
+            egui::Window::new(RichText::new(lang.text("重命名", "Rename")).size(scaled(13.0)))
+                .collapsible(false)
+                .resizable(false)
+                .default_width(scaled(360.0))
+                .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(if lang.is_zh() {
+                            format!("将 {old_name} 重命名为：")
+                        } else {
+                            format!("Rename {old_name} to:")
+                        })
+                        .size(scaled(11.0))
+                        .color(ui_muted()),
+                    );
+                    ui.add_space(6.0);
+                    let response = ui.add(
+                        egui::TextEdit::singleline(name)
+                            .hint_text(lang.text("新名称", "New name"))
+                            .desired_width(scaled(300.0)),
+                    );
+                    if response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        submit = true;
+                    }
+                    let ready = !name.trim().is_empty();
+                    sftp_dialog_buttons(
+                        ui,
+                        lang,
+                        lang.text("保存", "Save"),
+                        ui_text(),
+                        ready,
+                        &mut submit,
+                        &mut cancel,
+                    );
+                });
+            if submit && !name.trim().is_empty() {
+                let parent = sftp_parent_path(&old);
+                let new = join_remote(&parent, name.trim());
+                if new != old {
+                    pending = Some(SftpAction::Rename { old, new });
+                }
+            }
+        }
+        SftpDialog::Delete { path, is_dir } => {
+            let file_name = path.rsplit('/').next().unwrap_or(path.as_str()).to_owned();
+            let is_dir = *is_dir;
+            egui::Window::new(RichText::new(lang.text("删除", "Delete")).size(scaled(13.0)))
+                .collapsible(false)
+                .resizable(false)
+                .default_width(scaled(360.0))
+                .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(if lang.is_zh() {
+                            if is_dir {
+                                format!("确认删除目录 {file_name} 及其全部内容？")
+                            } else {
+                                format!("确认删除文件 {file_name}？")
+                            }
+                        } else if is_dir {
+                            format!("Delete folder {file_name} and all its contents?")
+                        } else {
+                            format!("Delete file {file_name}?")
+                        })
+                        .size(scaled(11.0))
+                        .color(ui_yellow()),
+                    );
+                    sftp_dialog_buttons(
+                        ui,
+                        lang,
+                        lang.text("删除", "Delete"),
+                        ui_red(),
+                        true,
+                        &mut submit,
+                        &mut cancel,
+                    );
+                });
+            if submit {
+                pending = Some(SftpAction::Delete {
+                    path: path.clone(),
+                    is_dir,
+                });
+            }
+        }
+    }
+
+    if !open || cancel {
+        *dialog = None;
+    } else if let Some(next) = pending {
+        action.sftp = Some(next);
+        *dialog = None;
+    }
+}
+
+fn sftp_dialog_buttons(
+    ui: &mut egui::Ui,
+    lang: Language,
+    submit_label: &str,
+    submit_color: egui::Color32,
+    enabled: bool,
+    submit: &mut bool,
+    cancel: &mut bool,
+) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(
+                        RichText::new(submit_label)
+                            .size(scaled(11.5))
+                            .color(submit_color),
+                    )
+                    .fill(ui_accent_soft())
+                    .min_size(vec2(80.0, 28.0)),
+                )
+                .clicked()
+            {
+                *submit = true;
+            }
+            if ui
+                .add_sized(
+                    [80.0, 28.0],
+                    egui::Button::new(
+                        RichText::new(lang.text("取消", "Cancel")).size(scaled(11.0)),
+                    ),
+                )
+                .clicked()
+            {
+                *cancel = true;
+            }
+        });
+    });
 }
 
 enum SftpTreeKind {
@@ -919,6 +1064,22 @@ fn sftp_message_row(ui: &mut egui::Ui, depth: usize, text: &str, color: egui::Co
         ui.add_space(16.0);
         ui.label(RichText::new(text).size(scaled(10.0)).color(color));
     });
+}
+
+fn sftp_column_label(ui: &mut egui::Ui, text: &str, width: f32, color: egui::Color32) {
+    let height = scaled(14.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).size(scaled(9.5)).color(color))
+                    .selectable(false),
+            );
+        },
+    );
 }
 
 fn join_remote(base: &str, name: &str) -> String {
