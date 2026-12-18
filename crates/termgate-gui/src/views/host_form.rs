@@ -215,6 +215,17 @@ impl HostForm {
                     });
                     ui.end_row();
 
+                    field_label(ui, lang.text("跳板机", "ProxyJump"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.proxy_jump)
+                            .hint_text(lang.text(
+                                "主机别名或 user@host:port，逗号分隔",
+                                "Host alias or user@host:port, comma separated",
+                            ))
+                            .desired_width(380.0),
+                    );
+                    ui.end_row();
+
                     field_label(ui, lang.text("用户", "User"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.username)

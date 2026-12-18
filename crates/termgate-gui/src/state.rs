@@ -127,6 +127,49 @@ impl SftpDirCache {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SftpConnectionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+#[derive(Clone, Debug)]
+pub struct SftpHostState {
+    pub connection: SftpConnectionState,
+    pub path: String,
+    /// Editable text currently shown in the address bar; synced to `path`
+    /// after navigation.
+    pub path_input: String,
+    pub entries: Vec<RemoteEntry>,
+    pub selected: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub name: String,
+    pub confirm_delete: Option<(String, bool)>,
+    pub back: Vec<String>,
+    pub forward: Vec<String>,
+}
+
+impl Default for SftpHostState {
+    fn default() -> Self {
+        Self {
+            connection: SftpConnectionState::Disconnected,
+            path: "/".into(),
+            path_input: "/".into(),
+            entries: Vec::new(),
+            selected: None,
+            loading: false,
+            error: None,
+            name: String::new(),
+            confirm_delete: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SftpRequestKind {
     Current,
@@ -211,21 +254,14 @@ pub struct AppState {
     pub tunnel_dialog: Option<HostId>,
     pub tunnel_edit: Option<u64>,
     pub terminals: HashMap<u64, TerminalBuffer>,
-    pub sftp_entries: Vec<RemoteEntry>,
-    pub sftp_path: String,
-    pub sftp_host: Option<HostId>,
-    pub sftp_selected: Option<String>,
-    pub sftp_loading: bool,
-    pub sftp_error: Option<String>,
+    pub sftp_hosts: HashMap<HostId, SftpHostState>,
     pub sftp_request_seq: u64,
     pub sftp_last_request: u64,
-    pub sftp_name: String,
     pub sftp_requests: HashMap<u64, SftpRequestRoute>,
     pub sftp_cache: HashMap<(HostId, String), SftpDirCache>,
     pub sftp_expanded: HashSet<(HostId, String)>,
     pub sftp_op_targets: HashMap<u64, SftpOpTarget>,
     pub sftp_upload_targets: HashMap<u64, (HostId, String)>,
-    pub sftp_confirm_delete: Option<(String, bool)>,
     pub sftp_transfers: Vec<SftpTransfer>,
     pub sftp_transfer_seq: u64,
     pub update_request_seq: u64,
@@ -576,21 +612,14 @@ impl AppState {
             tunnel_dialog: None,
             tunnel_edit: None,
             terminals: HashMap::new(),
-            sftp_entries: Vec::new(),
-            sftp_path: "/".into(),
-            sftp_host: None,
-            sftp_selected: None,
-            sftp_loading: false,
-            sftp_error: None,
+            sftp_hosts: HashMap::new(),
             sftp_request_seq: 0,
             sftp_last_request: 0,
-            sftp_name: String::new(),
             sftp_requests: HashMap::new(),
             sftp_cache: HashMap::new(),
             sftp_expanded: HashSet::new(),
             sftp_op_targets: HashMap::new(),
             sftp_upload_targets: HashMap::new(),
-            sftp_confirm_delete: None,
             sftp_transfers: Vec::new(),
             sftp_transfer_seq: 0,
             update_request_seq: 0,
@@ -807,6 +836,73 @@ impl AppState {
         self.tabs.iter().any(|tab| tab.host_id == host_id)
     }
 
+    pub fn sftp_host_state(&self, host_id: HostId) -> Option<&SftpHostState> {
+        self.sftp_hosts.get(&host_id)
+    }
+
+    pub fn sftp_host_state_mut(&mut self, host_id: HostId) -> &mut SftpHostState {
+        self.sftp_hosts.entry(host_id).or_default()
+    }
+
+    pub fn sftp_is_connected(&self, host_id: HostId) -> bool {
+        self.sftp_hosts
+            .get(&host_id)
+            .is_some_and(|state| state.connection == SftpConnectionState::Connected)
+    }
+
+    pub fn sftp_reset_for_connect(&mut self, host_id: HostId) {
+        let state = self.sftp_hosts.entry(host_id).or_default();
+        *state = SftpHostState {
+            connection: SftpConnectionState::Connecting,
+            loading: true,
+            ..SftpHostState::default()
+        };
+    }
+
+    /// Navigate to `path`, recording the previous directory in the back
+    /// history and clearing forward history.
+    pub fn sftp_navigate_to(&mut self, host_id: HostId, path: String) {
+        let state = self.sftp_hosts.entry(host_id).or_default();
+        if state.path != path {
+            state.back.push(state.path.clone());
+            state.forward.clear();
+            state.path = path.clone();
+        }
+        state.path_input = path;
+        state.selected = None;
+        state.confirm_delete = None;
+        state.name.clear();
+    }
+
+    pub fn sftp_go_back(&mut self, host_id: HostId) -> Option<String> {
+        let state = self.sftp_hosts.get_mut(&host_id)?;
+        let target = state.back.pop()?;
+        state.forward.push(state.path.clone());
+        state.path = target.clone();
+        state.path_input = target.clone();
+        state.selected = None;
+        state.confirm_delete = None;
+        state.name.clear();
+        Some(target)
+    }
+
+    pub fn sftp_go_forward(&mut self, host_id: HostId) -> Option<String> {
+        let state = self.sftp_hosts.get_mut(&host_id)?;
+        let target = state.forward.pop()?;
+        state.back.push(state.path.clone());
+        state.path = target.clone();
+        state.path_input = target.clone();
+        state.selected = None;
+        state.confirm_delete = None;
+        state.name.clear();
+        Some(target)
+    }
+
+    pub fn sftp_disconnect_host(&mut self, host_id: HostId) {
+        self.sftp_hosts.remove(&host_id);
+        self.sftp_invalidate_host(host_id);
+    }
+
     pub fn sftp_collapse(&mut self, host_id: HostId, path: &str) {
         let keys: Vec<(HostId, String)> = self
             .sftp_expanded
@@ -891,8 +987,8 @@ impl AppState {
     }
 
     pub fn sftp_entry_by_path(&self, host_id: HostId, path: &str) -> Option<RemoteEntry> {
-        if self.sftp_host == Some(host_id)
-            && let Some(entry) = self.sftp_entries.iter().find(|entry| entry.path == path)
+        if let Some(state) = self.sftp_hosts.get(&host_id)
+            && let Some(entry) = state.entries.iter().find(|entry| entry.path == path)
         {
             return Some(entry.clone());
         }
@@ -963,6 +1059,7 @@ impl AppState {
             .map(|tunnel| tunnel.id)
             .collect();
         self.tunnels.retain(|tunnel| tunnel.host_id != host_id);
+        self.sftp_disconnect_host(host_id);
         self.hosts.retain(|host| host.id != host_id);
         if self.selected_host == Some(host_id) {
             self.selected_host = self.active_tab().map(|tab| tab.host_id);
