@@ -1,27 +1,30 @@
 //! Async command/event bridge between the UI and SSH/tunnel services.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use russh_sftp::client::SftpSession;
 use tokio::sync::{Mutex, mpsc};
-
 use tokio_util::sync::CancellationToken;
 
-use crate::model::{Host, Tunnel, TunnelStatus};
-use crate::sftp::{self, RemoteEntry};
+use crate::model::{Host, HostId, Tunnel, TunnelStatus};
+use crate::sftp::{self, RemoteEntry, SftpError, TransferSummary};
 use crate::ssh::{self, PtyEvent, PtyHandle, SshConnection};
 use crate::tunnel::{self, RunningTunnel};
 use crate::update::{self, UpdateCheckOutcome, UpdateRelease};
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Debug)]
 pub enum Command {
     Connect {
         tab_id: u64,
         host: Host,
+        jumps: Vec<Host>,
     },
     Input {
         tab_id: u64,
@@ -37,10 +40,17 @@ pub enum Command {
     },
     TunnelStart {
         host: Host,
+        jumps: Vec<Host>,
         tunnel: Tunnel,
     },
     TunnelStop {
         id: u64,
+    },
+    SftpOpen {
+        request_id: u64,
+        host: Host,
+        jumps: Vec<Host>,
+        path: String,
     },
     SftpList {
         request_id: u64,
@@ -79,6 +89,9 @@ pub enum Command {
     SftpCancel {
         transfer_id: u64,
     },
+    SftpDisconnect {
+        host_id: HostId,
+    },
     UpdateCheck {
         request_id: u64,
     },
@@ -89,6 +102,7 @@ pub enum Command {
     UpdateCancel {
         request_id: u64,
     },
+    Shutdown,
 }
 
 #[derive(Debug)]
@@ -108,6 +122,11 @@ pub enum Event {
         id: u64,
         status: TunnelStatus,
         local_port: u16,
+        error: Option<String>,
+    },
+    SftpSession {
+        host_id: HostId,
+        connected: bool,
         error: Option<String>,
     },
     SftpListing {
@@ -130,6 +149,7 @@ pub enum Event {
     SftpDone {
         transfer_id: u64,
         error: Option<String>,
+        summary: Option<TransferSummary>,
     },
     UpdateChecked {
         request_id: u64,
@@ -145,6 +165,7 @@ pub enum Event {
         result: Result<PathBuf, String>,
         cancelled: bool,
     },
+    ShutdownDone,
     Error {
         message: String,
     },
@@ -198,6 +219,115 @@ impl CoreHandle {
     pub fn try_recv(&self) -> Option<Event> {
         self.rx.try_recv().ok()
     }
+
+    /// Ask the core to disconnect every session and wait briefly for it.
+    pub fn shutdown(&self) {
+        if self.tx.send(Command::Shutdown).is_err() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + SHUTDOWN_TIMEOUT + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            match self.rx.try_recv() {
+                Ok(Event::ShutdownDone) => return,
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+impl Drop for CoreHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+type SftpSessions = Arc<Mutex<HashMap<HostId, SftpEntry>>>;
+type SftpLocks = Arc<Mutex<HashMap<HostId, Arc<Mutex<()>>>>>;
+
+#[derive(Clone)]
+struct SftpEntry {
+    connection: Arc<SshConnection>,
+    sftp: Arc<SftpSession>,
+}
+
+async fn host_sftp_lock(locks: &SftpLocks, host_id: HostId) -> Arc<Mutex<()>> {
+    let mut map = locks.lock().await;
+    map.entry(host_id)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+async fn open_sftp_session(
+    host: &Host,
+    jumps: &[Host],
+    known_hosts: &Path,
+    timeout: Duration,
+    sessions: &SftpSessions,
+    locks: &SftpLocks,
+) -> Result<SftpEntry, SftpError> {
+    let lock = host_sftp_lock(locks, host.id).await;
+    let _guard = lock.lock().await;
+    if let Some(entry) = sessions.lock().await.get(&host.id).cloned() {
+        if !entry.connection.is_closed() {
+            return Ok(entry);
+        }
+        sessions.lock().await.remove(&host.id);
+    }
+    let connection = Arc::new(ssh::connect(host, jumps, known_hosts.to_path_buf(), timeout).await?);
+    let sftp = Arc::new(connection.open_sftp().await?);
+    let entry = SftpEntry { connection, sftp };
+    sessions.lock().await.insert(host.id, entry.clone());
+    Ok(entry)
+}
+
+async fn existing_sftp_session(
+    host_id: HostId,
+    sessions: &SftpSessions,
+) -> Result<SftpEntry, SftpError> {
+    let entry = sessions.lock().await.get(&host_id).cloned();
+    match entry {
+        None => Err(SftpError::Sftp("未连接".into())),
+        Some(entry) if entry.connection.is_closed() => {
+            let mut guard = sessions.lock().await;
+            if guard
+                .get(&host_id)
+                .is_some_and(|current| Arc::ptr_eq(&current.sftp, &entry.sftp))
+            {
+                guard.remove(&host_id);
+            }
+            Err(SftpError::Sftp("连接已断开".into()))
+        }
+        Some(entry) => Ok(entry),
+    }
+}
+
+async fn cleanup_closed_session(
+    host_id: HostId,
+    entry: &SftpEntry,
+    sessions: &SftpSessions,
+    sink: &EventSink,
+) -> bool {
+    if !entry.connection.is_closed() {
+        return false;
+    }
+    let mut guard = sessions.lock().await;
+    if guard
+        .get(&host_id)
+        .is_some_and(|current| Arc::ptr_eq(&current.sftp, &entry.sftp))
+    {
+        guard.remove(&host_id);
+    }
+    drop(guard);
+    sink.send(Event::SftpSession {
+        host_id,
+        connected: false,
+        error: Some("SFTP 会话已断开".into()),
+    });
+    true
 }
 
 async fn dispatch(
@@ -212,22 +342,28 @@ async fn dispatch(
     let connections: Arc<Mutex<HashMap<u64, Arc<SshConnection>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let tunnels: Arc<Mutex<HashMap<u64, RunningTunnel>>> = Arc::new(Mutex::new(HashMap::new()));
-    let sftp_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>> =
+    let sftp_cancels: Arc<Mutex<HashMap<u64, (HostId, CancellationToken)>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let sftp_sessions: SftpSessions = Arc::new(Mutex::new(HashMap::new()));
+    let sftp_locks: SftpLocks = Arc::new(Mutex::new(HashMap::new()));
     let update_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let timeout = Duration::from_secs(30);
 
     while let Some(command) = commands.recv().await {
         match command {
-            Command::Connect { tab_id, host } => {
+            Command::Connect {
+                tab_id,
+                host,
+                jumps,
+            } => {
                 let sink = sink.clone();
                 let known_hosts = known_hosts.clone();
                 let sessions = sessions.clone();
                 let connects = connects.clone();
                 let connections = connections.clone();
                 let task = tokio::spawn(async move {
-                    let connection = match ssh::connect(&host, known_hosts, timeout).await {
+                    let connection = match ssh::connect(&host, &jumps, known_hosts, timeout).await {
                         Ok(connection) => Arc::new(connection),
                         Err(error) => {
                             sink.send(Event::Closed {
@@ -300,10 +436,14 @@ async fn dispatch(
                     task.abort();
                 }
             }
-            Command::TunnelStart { host, tunnel } => {
+            Command::TunnelStart {
+                host,
+                jumps,
+                tunnel,
+            } => {
                 let id = tunnel.id;
                 let local_port = tunnel.local_port;
-                match tunnel::start(&host, &tunnel, known_hosts.clone(), timeout).await {
+                match tunnel::start(&host, &jumps, &tunnel, known_hosts.clone(), timeout).await {
                     Ok(running) => {
                         let actual_port = running.local_port;
                         tunnels.lock().await.insert(id, running);
@@ -335,19 +475,93 @@ async fn dispatch(
                     });
                 }
             }
+            Command::SftpOpen {
+                request_id,
+                host,
+                jumps,
+                path,
+            } => {
+                let sink = sink.clone();
+                let known_hosts = known_hosts.clone();
+                let sessions = sftp_sessions.clone();
+                let locks = sftp_locks.clone();
+                tokio::spawn(async move {
+                    let entry = match open_sftp_session(
+                        &host,
+                        &jumps,
+                        &known_hosts,
+                        timeout,
+                        &sessions,
+                        &locks,
+                    )
+                    .await
+                    {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            let text = error.to_string();
+                            sink.send(Event::SftpSession {
+                                host_id: host.id,
+                                connected: false,
+                                error: Some(text.clone()),
+                            });
+                            sink.send(Event::SftpListing {
+                                request_id,
+                                host_id: host.id,
+                                path,
+                                entries: Vec::new(),
+                                error: Some(text),
+                            });
+                            return;
+                        }
+                    };
+                    sink.send(Event::SftpSession {
+                        host_id: host.id,
+                        connected: true,
+                        error: None,
+                    });
+                    let (entries, error) = match sftp::list(&entry.sftp, &path).await {
+                        Ok(entries) => (entries, None),
+                        Err(error) => (Vec::new(), Some(error.to_string())),
+                    };
+                    sink.send(Event::SftpListing {
+                        request_id,
+                        host_id: host.id,
+                        path,
+                        entries,
+                        error,
+                    });
+                    cleanup_closed_session(host.id, &entry, &sessions, &sink).await;
+                });
+            }
             Command::SftpList {
                 request_id,
                 host,
                 path,
             } => {
                 let sink = sink.clone();
-                let known_hosts = known_hosts.clone();
+                let sessions = sftp_sessions.clone();
                 tokio::spawn(async move {
-                    let (entries, error) =
-                        match sftp::list(&host, &path, known_hosts, timeout).await {
-                            Ok(entries) => (entries, None),
-                            Err(error) => (Vec::new(), Some(error.to_string())),
-                        };
+                    let (entries, error) = match existing_sftp_session(host.id, &sessions).await {
+                        Ok(entry) => match sftp::list(&entry.sftp, &path).await {
+                            Ok(entries) => {
+                                cleanup_closed_session(host.id, &entry, &sessions, &sink).await;
+                                (entries, None)
+                            }
+                            Err(error) => {
+                                cleanup_closed_session(host.id, &entry, &sessions, &sink).await;
+                                (Vec::new(), Some(error.to_string()))
+                            }
+                        },
+                        Err(error) => {
+                            let text = error.to_string();
+                            sink.send(Event::SftpSession {
+                                host_id: host.id,
+                                connected: false,
+                                error: Some(text.clone()),
+                            });
+                            (Vec::new(), Some(text))
+                        }
+                    };
                     sink.send(Event::SftpListing {
                         request_id,
                         host_id: host.id,
@@ -363,9 +577,18 @@ async fn dispatch(
                 path,
             } => {
                 let sink = sink.clone();
-                let known_hosts = known_hosts.clone();
+                let sessions = sftp_sessions.clone();
                 tokio::spawn(async move {
-                    let result = sftp::create_dir(&host, &path, known_hosts, timeout).await;
+                    let result = match existing_sftp_session(host.id, &sessions).await {
+                        Ok(entry) => {
+                            let result = sftp::create_dir(&entry.sftp, &path).await;
+                            if result.is_err() {
+                                cleanup_closed_session(host.id, &entry, &sessions, &sink).await;
+                            }
+                            result
+                        }
+                        Err(error) => Err(error),
+                    };
                     sink.send(Event::SftpOpDone {
                         request_id,
                         error: result.err().map(|error| error.to_string()),
@@ -379,9 +602,18 @@ async fn dispatch(
                 is_dir,
             } => {
                 let sink = sink.clone();
-                let known_hosts = known_hosts.clone();
+                let sessions = sftp_sessions.clone();
                 tokio::spawn(async move {
-                    let result = sftp::remove(&host, &path, is_dir, known_hosts, timeout).await;
+                    let result = match existing_sftp_session(host.id, &sessions).await {
+                        Ok(entry) => {
+                            let result = sftp::remove(&entry.sftp, &path, is_dir).await;
+                            if result.is_err() {
+                                cleanup_closed_session(host.id, &entry, &sessions, &sink).await;
+                            }
+                            result
+                        }
+                        Err(error) => Err(error),
+                    };
                     sink.send(Event::SftpOpDone {
                         request_id,
                         error: result.err().map(|error| error.to_string()),
@@ -395,9 +627,18 @@ async fn dispatch(
                 new,
             } => {
                 let sink = sink.clone();
-                let known_hosts = known_hosts.clone();
+                let sessions = sftp_sessions.clone();
                 tokio::spawn(async move {
-                    let result = sftp::rename(&host, &old, &new, known_hosts, timeout).await;
+                    let result = match existing_sftp_session(host.id, &sessions).await {
+                        Ok(entry) => {
+                            let result = sftp::rename(&entry.sftp, &old, &new).await;
+                            if result.is_err() {
+                                cleanup_closed_session(host.id, &entry, &sessions, &sink).await;
+                            }
+                            result
+                        }
+                        Err(error) => Err(error),
+                    };
                     sink.send(Event::SftpOpDone {
                         request_id,
                         error: result.err().map(|error| error.to_string()),
@@ -411,10 +652,13 @@ async fn dispatch(
                 remote,
             } => {
                 let sink = sink.clone();
-                let known_hosts = known_hosts.clone();
+                let sessions = sftp_sessions.clone();
                 let cancels = sftp_cancels.clone();
                 let token = CancellationToken::new();
-                cancels.lock().await.insert(transfer_id, token.clone());
+                cancels
+                    .lock()
+                    .await
+                    .insert(transfer_id, (host.id, token.clone()));
                 tokio::spawn(async move {
                     let (progress_tx, mut progress_rx) =
                         mpsc::unbounded_channel::<crate::sftp::TransferProgress>();
@@ -429,22 +673,34 @@ async fn dispatch(
                             });
                         }
                     });
-                    let result = sftp::upload(
-                        &host,
-                        local,
-                        &remote,
-                        known_hosts,
-                        timeout,
-                        progress_tx,
-                        token,
-                    )
-                    .await;
+                    let result = match existing_sftp_session(host.id, &sessions).await {
+                        Ok(entry) => {
+                            let result =
+                                sftp::upload(&entry.sftp, local, &remote, progress_tx, token).await;
+                            if result.is_err() {
+                                cleanup_closed_session(host.id, &entry, &sessions, &sink).await;
+                            }
+                            result
+                        }
+                        Err(error) => {
+                            drop(progress_tx);
+                            Err(error)
+                        }
+                    };
                     let _ = progress_task.await;
                     cancels.lock().await.remove(&transfer_id);
-                    sink.send(Event::SftpDone {
-                        transfer_id,
-                        error: result.err().map(|error| error.to_string()),
-                    });
+                    match result {
+                        Ok(summary) => sink.send(Event::SftpDone {
+                            transfer_id,
+                            error: None,
+                            summary: Some(summary),
+                        }),
+                        Err(error) => sink.send(Event::SftpDone {
+                            transfer_id,
+                            error: Some(error.to_string()),
+                            summary: None,
+                        }),
+                    }
                 });
             }
             Command::SftpDownload {
@@ -454,10 +710,13 @@ async fn dispatch(
                 local,
             } => {
                 let sink = sink.clone();
-                let known_hosts = known_hosts.clone();
+                let sessions = sftp_sessions.clone();
                 let cancels = sftp_cancels.clone();
                 let token = CancellationToken::new();
-                cancels.lock().await.insert(transfer_id, token.clone());
+                cancels
+                    .lock()
+                    .await
+                    .insert(transfer_id, (host.id, token.clone()));
                 tokio::spawn(async move {
                     let (progress_tx, mut progress_rx) =
                         mpsc::unbounded_channel::<crate::sftp::TransferProgress>();
@@ -472,28 +731,65 @@ async fn dispatch(
                             });
                         }
                     });
-                    let result = sftp::download(
-                        &host,
-                        &remote,
-                        local,
-                        known_hosts,
-                        timeout,
-                        progress_tx,
-                        token,
-                    )
-                    .await;
+                    let result = match existing_sftp_session(host.id, &sessions).await {
+                        Ok(entry) => {
+                            let result =
+                                sftp::download(&entry.sftp, &remote, local, progress_tx, token)
+                                    .await;
+                            if result.is_err() {
+                                cleanup_closed_session(host.id, &entry, &sessions, &sink).await;
+                            }
+                            result
+                        }
+                        Err(error) => {
+                            drop(progress_tx);
+                            Err(error)
+                        }
+                    };
                     let _ = progress_task.await;
                     cancels.lock().await.remove(&transfer_id);
-                    sink.send(Event::SftpDone {
-                        transfer_id,
-                        error: result.err().map(|error| error.to_string()),
-                    });
+                    match result {
+                        Ok(summary) => sink.send(Event::SftpDone {
+                            transfer_id,
+                            error: None,
+                            summary: Some(summary),
+                        }),
+                        Err(error) => sink.send(Event::SftpDone {
+                            transfer_id,
+                            error: Some(error.to_string()),
+                            summary: None,
+                        }),
+                    }
                 });
             }
             Command::SftpCancel { transfer_id } => {
-                if let Some(token) = sftp_cancels.lock().await.get(&transfer_id) {
+                if let Some((_, token)) = sftp_cancels.lock().await.get(&transfer_id) {
                     token.cancel();
                 }
+            }
+            Command::SftpDisconnect { host_id } => {
+                let entry = sftp_sessions.lock().await.remove(&host_id);
+                {
+                    let cancels = sftp_cancels.lock().await;
+                    for (host, token) in cancels.values() {
+                        if *host == host_id {
+                            token.cancel();
+                        }
+                    }
+                }
+                if let Some(entry) = entry {
+                    tokio::spawn(async move {
+                        let _ = tokio::join!(
+                            tokio::time::timeout(SHUTDOWN_TIMEOUT, entry.connection.disconnect()),
+                            tokio::time::timeout(Duration::from_millis(500), entry.sftp.close()),
+                        );
+                    });
+                }
+                sink.send(Event::SftpSession {
+                    host_id,
+                    connected: false,
+                    error: None,
+                });
             }
             Command::UpdateCheck { request_id } => {
                 let sink = sink.clone();
@@ -536,6 +832,40 @@ async fn dispatch(
                 if let Some(token) = update_cancels.lock().await.get(&request_id) {
                     token.cancel();
                 }
+            }
+            Command::Shutdown => {
+                for (_, task) in connects.lock().await.drain() {
+                    task.abort();
+                }
+                for (_, (_, token)) in sftp_cancels.lock().await.drain() {
+                    token.cancel();
+                }
+                for (_, token) in update_cancels.lock().await.drain() {
+                    token.cancel();
+                }
+                for (_, running) in tunnels.lock().await.drain() {
+                    running.stop();
+                }
+                let mut tasks = Vec::new();
+                for (_, entry) in sftp_sessions.lock().await.drain() {
+                    tasks.push(tokio::spawn(async move {
+                        let _ = tokio::join!(
+                            tokio::time::timeout(SHUTDOWN_TIMEOUT, entry.connection.disconnect()),
+                            tokio::time::timeout(Duration::from_millis(500), entry.sftp.close()),
+                        );
+                    }));
+                }
+                for (_, connection) in connections.lock().await.drain() {
+                    tasks.push(tokio::spawn(async move {
+                        let _ =
+                            tokio::time::timeout(SHUTDOWN_TIMEOUT, connection.disconnect()).await;
+                    }));
+                }
+                for task in tasks {
+                    let _ = task.await;
+                }
+                sink.send(Event::ShutdownDone);
+                break;
             }
         }
     }

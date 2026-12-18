@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use termgate_core::model::{AuthKind, Host};
 use termgate_core::sftp;
+use termgate_core::ssh;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -25,9 +26,12 @@ async fn main() {
     let _ = std::fs::remove_file(&known_hosts);
     let timeout = Duration::from_secs(10);
 
-    let entries = sftp::list(&host, "/", known_hosts.clone(), timeout)
+    let connection = ssh::connect(&host, &[], known_hosts, timeout)
         .await
-        .expect("list");
+        .expect("connect");
+    let sftp = connection.open_sftp().await.expect("sftp session");
+
+    let entries = sftp::list(&sftp, "/").await.expect("list");
     println!(
         "list / -> {:?}",
         entries.iter().map(|e| &e.name).collect::<Vec<_>>()
@@ -38,11 +42,9 @@ async fn main() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let progress = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     sftp::upload(
-        &host,
+        &sftp,
         local.clone(),
         "/probe.txt",
-        known_hosts.clone(),
-        timeout,
         tx,
         CancellationToken::new(),
     )
@@ -51,14 +53,13 @@ async fn main() {
     let _ = progress.await;
 
     let download = std::env::temp_dir().join("termgate-sftp-probe-download.txt");
+    let _ = std::fs::remove_file(&download);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let progress = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     sftp::download(
-        &host,
+        &sftp,
         "/probe.txt",
         download.clone(),
-        known_hosts.clone(),
-        timeout,
         tx,
         CancellationToken::new(),
     )
@@ -67,24 +68,17 @@ async fn main() {
     let _ = progress.await;
     assert_eq!(std::fs::read_to_string(&download).unwrap(), "probe-upload");
 
-    sftp::create_dir(&host, "/probe-dir", known_hosts.clone(), timeout)
+    sftp::create_dir(&sftp, "/probe-dir").await.expect("mkdir");
+    sftp::rename(&sftp, "/probe-dir", "/probe-dir-renamed")
         .await
-        .expect("mkdir");
-    sftp::rename(
-        &host,
-        "/probe-dir",
-        "/probe-dir-renamed",
-        known_hosts.clone(),
-        timeout,
-    )
-    .await
-    .expect("rename");
-    sftp::remove(&host, "/probe.txt", false, known_hosts.clone(), timeout)
+        .expect("rename");
+    sftp::remove(&sftp, "/probe.txt", false)
         .await
         .expect("remove file");
-    sftp::remove(&host, "/probe-dir-renamed", true, known_hosts, timeout)
+    sftp::remove(&sftp, "/probe-dir-renamed", true)
         .await
         .expect("remove dir");
 
+    connection.disconnect().await;
     println!("SFTP probe ok");
 }

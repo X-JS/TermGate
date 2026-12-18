@@ -1,5 +1,6 @@
 //! Russh-backed SSH connection, PTY session, and authentication.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,6 +81,9 @@ impl client::Handler for ClientHandler {
 
 pub struct SshConnection {
     handle: Arc<Handle<ClientHandler>>,
+    /// Handles of ProxyJump hop connections; kept alive until the target
+    /// session ends and disconnected together on shutdown.
+    upstream: Vec<Arc<Handle<ClientHandler>>>,
     pub host: String,
     pub port: u16,
 }
@@ -133,11 +137,20 @@ impl SshConnection {
             .map_err(SshError::from)
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed() || self.upstream.iter().any(|handle| handle.is_closed())
+    }
+
     pub async fn disconnect(&self) {
         let _ = self
             .handle
             .disconnect(Disconnect::ByApplication, "", "zh-CN")
             .await;
+        for handle in &self.upstream {
+            let _ = handle
+                .disconnect(Disconnect::ByApplication, "", "zh-CN")
+                .await;
+        }
     }
 }
 
@@ -259,8 +272,85 @@ async fn pty_loop(
     Ok(())
 }
 
+/// Resolve `Host::proxy_jump` entries into concrete jump hosts.
+///
+/// Entries matching a configured host alias reuse that host's own settings
+/// (including credentials). Other entries are parsed as `[user@]host[:port]`
+/// temporary addresses using the target host's credentials.
+pub fn resolve_proxy_jumps(target: &Host, configured: &[Host]) -> Vec<Host> {
+    target
+        .proxy_jump
+        .iter()
+        .filter_map(|raw| {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            if let Some(host) = configured.iter().find(|host| host.alias == raw) {
+                return Some(host.clone());
+            }
+            Some(parse_temporary_jump(target, raw))
+        })
+        .collect()
+}
+
+fn parse_temporary_jump(target: &Host, raw: &str) -> Host {
+    let (username, address) = match raw.rsplit_once('@') {
+        Some((user, address)) if !user.is_empty() => (user.to_owned(), address),
+        _ => (target.username.clone(), raw),
+    };
+    let (host, port) = parse_jump_address(address);
+    Host {
+        id: 0,
+        alias: raw.to_owned(),
+        host,
+        port,
+        username,
+        auth: target.auth,
+        key_path: target.key_path.clone(),
+        agent_path: target.agent_path.clone(),
+        password: target.password.clone(),
+        passphrase: target.passphrase.clone(),
+        ..Host::default()
+    }
+}
+
+fn parse_jump_address(address: &str) -> (String, u16) {
+    if let Some(rest) = address.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let host = rest[..end].to_owned();
+        let tail = &rest[end + 1..];
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok())
+            .unwrap_or(22);
+        return (host, port);
+    }
+    if let Some((host, port)) = address.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && !port.is_empty()
+        && port.chars().all(|ch| ch.is_ascii_digit())
+        && let Ok(port) = port.parse::<u16>()
+    {
+        return (host.to_owned(), port);
+    }
+    (address.to_owned(), 22)
+}
+
+fn client_config() -> Arc<client::Config> {
+    Arc::new(client::Config {
+        inactivity_timeout: None,
+        keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 3,
+        ..Default::default()
+    })
+}
+
 pub async fn connect(
     host: &Host,
+    jumps: &[Host],
     known_hosts: PathBuf,
     timeout: Duration,
 ) -> Result<SshConnection, SshError> {
@@ -268,33 +358,105 @@ pub async fn connect(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(15)),
-        keepalive_max: 3,
-        ..Default::default()
-    });
-    let handler = ClientHandler {
-        host: host.host.clone(),
-        port: host.port,
-        known_hosts,
-    };
+    let mut seen = HashSet::new();
+    seen.insert((host.host.clone(), host.port));
+    for jump in jumps {
+        if !seen.insert((jump.host.clone(), jump.port)) {
+            return Err(SshError::Connect(format!(
+                "跳板链路存在循环: {}:{}",
+                jump.host, jump.port
+            )));
+        }
+    }
 
-    let target = format!("{}:{}", host.host, host.port);
-    let connect = client::connect(config, (host.host.as_str(), host.port), handler);
-    let mut session = match tokio::time::timeout(timeout, connect).await {
-        Err(_) => return Err(SshError::Timeout),
-        Ok(Err(error)) => return Err(map_connect_error(&target, &error)),
-        Ok(Ok(session)) => session,
-    };
+    match tokio::time::timeout(timeout, establish(host, jumps, known_hosts.as_path())).await {
+        Err(_) => Err(SshError::Timeout),
+        Ok(result) => result,
+    }
+}
 
-    authenticate(&mut session, host).await?;
-
+async fn establish(
+    host: &Host,
+    jumps: &[Host],
+    known_hosts: &std::path::Path,
+) -> Result<SshConnection, SshError> {
+    let mut upstream: Vec<Arc<Handle<ClientHandler>>> = Vec::new();
+    let mut previous: Option<Arc<Handle<ClientHandler>>> = None;
+    let mut target: Option<Arc<Handle<ClientHandler>>> = None;
+    let hops: Vec<(&Host, bool)> = jumps
+        .iter()
+        .map(|host| (host, true))
+        .chain(std::iter::once((host, false)))
+        .collect();
+    for (hop, is_jump) in hops {
+        let handler = ClientHandler {
+            host: hop.host.clone(),
+            port: hop.port,
+            known_hosts: known_hosts.to_path_buf(),
+        };
+        let mut session = connect_hop(previous.as_ref(), hop, handler)
+            .await
+            .map_err(|error| hop_error(hop, is_jump, error))?;
+        authenticate(&mut session, hop)
+            .await
+            .map_err(|error| hop_error(hop, is_jump, error))?;
+        let handle = Arc::new(session);
+        if is_jump {
+            upstream.push(handle.clone());
+        } else {
+            target = Some(handle.clone());
+        }
+        previous = Some(handle);
+    }
     Ok(SshConnection {
-        handle: Arc::new(session),
+        handle: target.expect("target connection handle"),
+        upstream,
         host: host.host.clone(),
         port: host.port,
     })
+}
+
+async fn connect_hop(
+    previous: Option<&Arc<Handle<ClientHandler>>>,
+    hop: &Host,
+    handler: ClientHandler,
+) -> Result<Handle<ClientHandler>, SshError> {
+    let config = client_config();
+    match previous {
+        Some(previous) => {
+            let channel = previous
+                .channel_open_direct_tcpip(&hop.host, hop.port as u32, "127.0.0.1", 0)
+                .await
+                .map_err(SshError::from)?;
+            client::connect_stream(config, channel.into_stream(), handler)
+                .await
+                .map_err(|error| SshError::Connect(error.to_string()))
+        }
+        None => {
+            let target = format!("{}:{}", hop.host, hop.port);
+            client::connect(config, (hop.host.as_str(), hop.port), handler)
+                .await
+                .map_err(|error| map_connect_error(&target, &error))
+        }
+    }
+}
+
+fn hop_error(hop: &Host, is_jump: bool, error: SshError) -> SshError {
+    if !is_jump {
+        return error;
+    }
+    let label = if hop.alias.trim().is_empty() {
+        format!("{}@{}:{}", hop.username, hop.host, hop.port)
+    } else {
+        format!("{} ({}@{}:{})", hop.alias, hop.username, hop.host, hop.port)
+    };
+    match error {
+        SshError::Timeout => SshError::Connect(format!("跳板 {label} 连接超时")),
+        SshError::HostKeyChanged(detail) => {
+            SshError::HostKeyChanged(format!("跳板 {label}: {detail}"))
+        }
+        other => SshError::Connect(format!("跳板 {label} 失败: {other}")),
+    }
 }
 
 fn map_connect_error(target: &str, error: &anyhow::Error) -> SshError {
@@ -482,4 +644,57 @@ fn expand_tilde(path: &str) -> PathBuf {
         return home.home_dir().join(rest);
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(alias: &str, address: &str, port: u16, username: &str) -> Host {
+        Host {
+            alias: alias.into(),
+            host: address.into(),
+            port,
+            username: username.into(),
+            ..Host::default()
+        }
+    }
+
+    #[test]
+    fn proxy_jump_alias_reuses_configured_host() {
+        let target = Host {
+            proxy_jump: vec!["bastion".into(), " ops@10.0.0.9:2222 ".into(), "".into()],
+            username: "target-user".into(),
+            password: Some("target-pass".into()),
+            ..Host::default()
+        };
+        let mut bastion = host("bastion", "203.0.113.5", 2200, "ops");
+        bastion.password = Some("bastion-pass".into());
+        let jumps = resolve_proxy_jumps(&target, &[bastion]);
+        assert_eq!(jumps.len(), 2);
+        assert_eq!(jumps[0].host, "203.0.113.5");
+        assert_eq!(jumps[0].port, 2200);
+        assert_eq!(jumps[0].username, "ops");
+        assert_eq!(jumps[0].password.as_deref(), Some("bastion-pass"));
+        assert_eq!(jumps[1].host, "10.0.0.9");
+        assert_eq!(jumps[1].port, 2222);
+        assert_eq!(jumps[1].username, "ops");
+        assert_eq!(jumps[1].password.as_deref(), Some("target-pass"));
+    }
+
+    #[test]
+    fn proxy_jump_address_defaults_to_target_user_and_port_22() {
+        let target = Host {
+            proxy_jump: vec!["jump.example.com".into(), "[2001:db8::1]:2022".into()],
+            username: "target-user".into(),
+            ..Host::default()
+        };
+        let jumps = resolve_proxy_jumps(&target, &[]);
+        assert_eq!(jumps.len(), 2);
+        assert_eq!(jumps[0].host, "jump.example.com");
+        assert_eq!(jumps[0].port, 22);
+        assert_eq!(jumps[0].username, "target-user");
+        assert_eq!(jumps[1].host, "2001:db8::1");
+        assert_eq!(jumps[1].port, 2022);
+    }
 }

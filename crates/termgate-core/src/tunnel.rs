@@ -41,6 +41,7 @@ impl RunningTunnel {
 
 pub async fn start(
     host: &Host,
+    jumps: &[Host],
     tunnel: &Tunnel,
     known_hosts: std::path::PathBuf,
     connect_timeout: Duration,
@@ -50,7 +51,7 @@ pub async fn start(
     }
 
     let connection = Arc::new(
-        ssh::connect(host, known_hosts, connect_timeout)
+        ssh::connect(host, jumps, known_hosts, connect_timeout)
             .await
             .map_err(TunnelError::from)?,
     );

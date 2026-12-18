@@ -81,7 +81,23 @@ pub fn backend_error(lang: Language, message: &str) -> String {
             rest.replace("已被占用", "is already in use")
         );
     }
+    if let Some(rest) = message.strip_prefix("跳板链路存在循环: ") {
+        return format!("ProxyJump chain contains a loop: {rest}");
+    }
+    if let Some(rest) = message.strip_prefix("跳板 ") {
+        if let Some(hop) = rest.strip_suffix(" 连接超时") {
+            return format!("Jump host {hop} timed out");
+        }
+        if let Some((hop, detail)) = rest.split_once(" 失败: ") {
+            return format!("Jump host {hop} failed: {detail}");
+        }
+        return format!("Jump host {rest}");
+    }
     for (zh, en) in [
+        ("SFTP 会话已断开", "SFTP session disconnected"),
+        ("SFTP 未连接", "SFTP is not connected"),
+        ("未连接", "Not connected"),
+        ("连接已断开", "Connection closed"),
         (
             "主机密钥已变更，连接已阻止: ",
             "Host key changed; connection blocked: ",

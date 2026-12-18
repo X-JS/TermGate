@@ -7,8 +7,8 @@ use termgate_core::update::{UpdateAsset, UpdateRelease};
 use termgate_gui::i18n::{Language, UNGROUPED};
 use termgate_gui::mock::LogLevel;
 use termgate_gui::state::{
-    AppState, SFTP_CACHE_TTL, SftpDirCache, SftpDirState, SftpRequestKind, SftpRequestRoute,
-    path_within, sftp_parent_path,
+    AppState, SFTP_CACHE_TTL, SftpConnectionState, SftpDirCache, SftpDirState, SftpRequestKind,
+    SftpRequestRoute, path_within, sftp_parent_path,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -503,9 +503,12 @@ fn sftp_listing_routes_are_matched_and_stale_responses_dropped() {
 #[test]
 fn sftp_expansion_cache_lookup_and_invalidation() {
     let mut state = AppState::demo();
-    state.sftp_host = Some(1);
-    state.sftp_path = "/a".into();
-    state.sftp_entries = vec![remote_entry("/a/b", true)];
+    {
+        let host_state = state.sftp_host_state_mut(1);
+        host_state.connection = SftpConnectionState::Connected;
+        host_state.path = "/a".into();
+        host_state.entries = vec![remote_entry("/a/b", true)];
+    }
     state.sftp_cache.insert(
         (1, "/a/b".into()),
         cache(vec![remote_entry("/a/b/file.txt", false)], 5.0),
@@ -529,4 +532,78 @@ fn sftp_expansion_cache_lookup_and_invalidation() {
     assert!(!state.sftp_expanded.contains(&(1, "/a".to_owned())));
     assert!(!state.sftp_expanded.contains(&(1, "/a/b".to_owned())));
     assert!(state.sftp_expanded.contains(&(1, "/ab".to_owned())));
+}
+
+#[test]
+fn closing_host_tab_keeps_background_sftp_state_for_other_hosts() {
+    let mut state = AppState::demo();
+    {
+        let host_state = state.sftp_host_state_mut(1);
+        host_state.connection = SftpConnectionState::Connected;
+        host_state.path = "/var/log".into();
+        host_state.path_input = "/var/log".into();
+        host_state.entries = vec![remote_entry("/var/log/syslog", false)];
+    }
+    let tab_id = state
+        .tabs
+        .iter()
+        .find(|tab| tab.host_id == 1)
+        .map(|tab| tab.id)
+        .unwrap();
+    state.close_tab(tab_id);
+    assert!(state.sftp_is_connected(1));
+    let kept = state.sftp_host_state(1).unwrap();
+    assert_eq!(kept.path, "/var/log");
+    assert_eq!(kept.entries.len(), 1);
+
+    state.select_host(2);
+    assert!(!state.sftp_is_connected(2));
+    assert!(state.sftp_is_connected(1));
+    state.select_host(1);
+    assert_eq!(
+        state.sftp_host_state(1).map(|host| host.path.as_str()),
+        Some("/var/log")
+    );
+}
+
+#[test]
+fn sftp_navigation_tracks_back_and_forward_per_host() {
+    let mut state = AppState::demo();
+    state.sftp_host_state_mut(1).connection = SftpConnectionState::Connected;
+    state.sftp_navigate_to(1, "/a".into());
+    state.sftp_navigate_to(1, "/a/b".into());
+    assert_eq!(state.sftp_host_state(1).unwrap().path, "/a/b");
+    assert_eq!(state.sftp_go_back(1), Some("/a".to_owned()));
+    assert_eq!(state.sftp_go_back(1), Some("/".to_owned()));
+    assert_eq!(state.sftp_go_back(1), None);
+    assert_eq!(state.sftp_go_forward(1), Some("/a".to_owned()));
+    assert_eq!(state.sftp_go_forward(1), Some("/a/b".to_owned()));
+    assert_eq!(state.sftp_go_forward(1), None);
+
+    state.sftp_go_back(1);
+    state.sftp_navigate_to(1, "/c".into());
+    assert_eq!(state.sftp_go_forward(1), None);
+    assert_eq!(state.sftp_host_state(1).unwrap().path, "/c");
+    assert!(!state.sftp_is_connected(2));
+}
+
+#[test]
+fn sftp_disconnect_clears_host_state_and_cache_only_for_that_host() {
+    let mut state = AppState::demo();
+    for host_id in [1, 2] {
+        let host_state = state.sftp_host_state_mut(host_id);
+        host_state.connection = SftpConnectionState::Connected;
+        host_state.path = "/data".into();
+        host_state.entries = vec![remote_entry("/data/a", false)];
+        state
+            .sftp_cache
+            .insert((host_id, "/data".into()), cache(vec![], 1.0));
+        state.sftp_expanded.insert((host_id, "/data".into()));
+    }
+    state.sftp_disconnect_host(1);
+    assert!(state.sftp_host_state(1).is_none());
+    assert!(state.sftp_cache.keys().all(|(host, _)| *host != 1));
+    assert!(state.sftp_expanded.iter().all(|(host, _)| *host != 1));
+    assert!(state.sftp_is_connected(2));
+    assert!(state.sftp_cache.contains_key(&(2, "/data".to_owned())));
 }

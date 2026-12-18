@@ -5,13 +5,15 @@ use std::sync::Arc;
 use eframe::egui::{self, Align2, FontId, Frame, Margin, RichText, Stroke, vec2};
 use termgate_core::model::{Host, HostId, HostStatus, Tunnel, TunnelStatus};
 use termgate_core::runtime::{self, Command, CoreHandle, Event};
+use termgate_core::sftp::{TransferSummary, normalize_remote_path};
+use termgate_core::ssh;
 use termgate_core::update::{UpdateCheckOutcome, UpdateRelease};
 
 use crate::i18n::host_status_label;
 use crate::mock::LogLevel;
 use crate::state::{
-    AppState, SftpDirCache, SftpDirState, SftpOpTarget, SftpRequestKind, SftpRequestRoute,
-    UiSettings, status_color,
+    AppState, SftpConnectionState, SftpDirCache, SftpDirState, SftpOpTarget, SftpRequestKind,
+    SftpRequestRoute, UiSettings, status_color,
 };
 use crate::theme::*;
 use crate::views;
@@ -32,6 +34,11 @@ pub struct TermGateApp {
     toast: Option<Toast>,
     update: UpdateUiState,
     update_dialog_open: bool,
+    tray: crate::tray::TrayIcon,
+    exiting: bool,
+    exit_close_sent: bool,
+    clock: std::time::Instant,
+    egui_time_base: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -103,8 +110,12 @@ impl TermGateApp {
             runtime::default_data_dir(),
             Arc::new(move || waker_ctx.request_repaint()),
         );
+        let state = AppState::load();
+        let tray = crate::tray::TrayIcon::new(ctx, state.settings.language.is_zh());
+        let clock = std::time::Instant::now();
+        let egui_time_base = ctx.input(|input| input.time);
         let mut app = Self {
-            state: AppState::load(),
+            state,
             core,
             host_form: None,
             group_manager: views::groups::GroupManager::default(),
@@ -119,6 +130,11 @@ impl TermGateApp {
             toast: None,
             update: UpdateUiState::Idle,
             update_dialog_open: false,
+            tray,
+            exiting: false,
+            exit_close_sent: false,
+            clock,
+            egui_time_base,
         };
         if let Some(release) = app.state.cached_update_release.clone() {
             app.update = UpdateUiState::Available(release);
@@ -161,11 +177,19 @@ impl TermGateApp {
         app
     }
 
-    fn notify(&mut self, ctx: &egui::Context, text: impl Into<String>) {
+    fn now(&self) -> f64 {
+        self.egui_time_base + self.clock.elapsed().as_secs_f64()
+    }
+
+    fn notify(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
         self.toast = Some(Toast {
             text: text.into(),
-            created: ctx.input(|input| input.time),
+            created: self.now(),
         });
+    }
+
+    fn resolved_jumps(&self, host: &Host) -> Vec<Host> {
+        ssh::resolve_proxy_jumps(host, &self.state.hosts)
     }
 
     fn start_update_check(&mut self, manual: bool) {
@@ -269,8 +293,12 @@ impl TermGateApp {
         self.state
             .terminals
             .insert(tab_id, crate::state::TerminalBuffer::new(100, 30));
-        self.state.sftp_invalidate_host(host_id);
-        self.core.send(Command::Connect { tab_id, host });
+        let jumps = self.resolved_jumps(&host);
+        self.core.send(Command::Connect {
+            tab_id,
+            host,
+            jumps,
+        });
     }
 
     fn request_close_tab(&mut self, tab_id: u64) {
@@ -477,6 +505,7 @@ impl TermGateApp {
             self.reconnects.remove(&tab_id);
             self.core.send(Command::CloseTab { tab_id });
         }
+        self.core.send(Command::SftpDisconnect { host_id });
         let _ = self.state.save();
     }
 
@@ -847,6 +876,36 @@ impl TermGateApp {
                         self.notify(ctx, error);
                     }
                 }
+                Event::SftpSession {
+                    host_id,
+                    connected,
+                    error,
+                } => {
+                    let error = error.map(|error| crate::i18n::backend_error(lang, &error));
+                    if connected {
+                        let state = self.state.sftp_host_state_mut(host_id);
+                        state.connection = SftpConnectionState::Connected;
+                        state.error = None;
+                    } else {
+                        let state = self.state.sftp_host_state_mut(host_id);
+                        state.connection = SftpConnectionState::Disconnected;
+                        state.loading = false;
+                        if let Some(error) = error
+                            && state.error.as_deref() != Some(error.as_str())
+                        {
+                            state.error = Some(error.clone());
+                            self.state.log_host(
+                                host_id,
+                                LogLevel::Error,
+                                if lang.is_zh() {
+                                    format!("SFTP 连接失败或已断开：{error}")
+                                } else {
+                                    format!("SFTP connection failed or closed: {error}")
+                                },
+                            );
+                        }
+                    }
+                }
                 Event::SftpListing {
                     request_id,
                     host_id,
@@ -860,25 +919,32 @@ impl TermGateApp {
                     else {
                         continue;
                     };
-                    let now = ctx.input(|input| input.time);
+                    let now = self.now();
                     let error = error.map(|error| crate::i18n::backend_error(lang, &error));
                     match route.kind {
                         SftpRequestKind::Current => {
-                            if self.state.panel_host().map(|host| host.id) != Some(host_id) {
-                                continue;
-                            }
-                            self.state.sftp_loading = false;
                             if let Some(error) = error {
-                                self.state.log_host(
-                                    host_id,
-                                    LogLevel::Error,
-                                    if lang.is_zh() {
-                                        format!("读取远端目录失败：{error}")
-                                    } else {
-                                        format!("Failed to list remote directory: {error}")
-                                    },
-                                );
-                                self.state.sftp_error = Some(error.clone());
+                                let already_logged = self
+                                    .state
+                                    .sftp_host_state(host_id)
+                                    .and_then(|state| state.error.as_deref())
+                                    == Some(error.as_str());
+                                if !already_logged {
+                                    self.state.log_host(
+                                        host_id,
+                                        LogLevel::Error,
+                                        if lang.is_zh() {
+                                            format!("读取远端目录失败：{error}")
+                                        } else {
+                                            format!("Failed to list remote directory: {error}")
+                                        },
+                                    );
+                                }
+                                let state = self.state.sftp_host_state_mut(host_id);
+                                state.loading = false;
+                                if state.error.as_deref() != Some(error.as_str()) {
+                                    state.error = Some(error.clone());
+                                }
                                 self.state.sftp_cache.insert(
                                     (host_id, path.clone()),
                                     SftpDirCache {
@@ -888,9 +954,13 @@ impl TermGateApp {
                                     },
                                 );
                             } else {
-                                self.state.sftp_path = path.clone();
-                                self.state.sftp_entries = entries.clone();
-                                self.state.sftp_error = None;
+                                let state = self.state.sftp_host_state_mut(host_id);
+                                state.connection = SftpConnectionState::Connected;
+                                state.loading = false;
+                                state.path = path.clone();
+                                state.path_input = path.clone();
+                                state.entries = entries.clone();
+                                state.error = None;
                                 self.state.sftp_cache.insert(
                                     (host_id, path),
                                     SftpDirCache {
@@ -933,7 +1003,6 @@ impl TermGateApp {
                     let host_id = target
                         .as_ref()
                         .map(|target| target.host_id)
-                        .or(self.state.sftp_host)
                         .or_else(|| self.state.panel_host().map(|host| host.id));
                     if let Some(error) = error {
                         let error = crate::i18n::backend_error(lang, &error);
@@ -947,7 +1016,11 @@ impl TermGateApp {
                                 format!("SFTP operation failed: {error}")
                             },
                         );
-                        self.state.sftp_error = Some(error.clone());
+                        if let Some(host_id) = host_id {
+                            let state = self.state.sftp_host_state_mut(host_id);
+                            state.error = Some(error.clone());
+                            state.loading = false;
+                        }
                         self.notify(ctx, error);
                     } else {
                         if let Some(target) = target {
@@ -956,8 +1029,12 @@ impl TermGateApp {
                             if let Some(new_path) = target.new_path {
                                 self.state.sftp_invalidate_path(target.host_id, &new_path);
                             }
+                            if self.state.sftp_is_connected(target.host_id) {
+                                self.sftp_list_for_host(target.host_id);
+                            }
+                        } else {
+                            self.sftp_list_active();
                         }
-                        self.sftp_list_active();
                     }
                 }
                 Event::SftpProgress {
@@ -978,7 +1055,11 @@ impl TermGateApp {
                         transfer.status = crate::state::TransferStatus::Running;
                     }
                 }
-                Event::SftpDone { transfer_id, error } => {
+                Event::SftpDone {
+                    transfer_id,
+                    error,
+                    summary,
+                } => {
                     let upload_target = self.state.sftp_upload_targets.remove(&transfer_id);
                     let host_id = self
                         .state
@@ -993,23 +1074,30 @@ impl TermGateApp {
                         .find(|transfer| transfer.id == transfer_id)
                         .map(|transfer| transfer.file.clone())
                         .unwrap_or_default();
+                    let error = error.map(|error| crate::i18n::backend_error(lang, &error));
+                    let failed = summary
+                        .as_ref()
+                        .map(|summary: &TransferSummary| summary.failed.clone())
+                        .unwrap_or_default();
+                    let skipped = summary.as_ref().map(|summary| summary.skipped).unwrap_or(0);
+                    let files = summary.as_ref().map(|summary| summary.files).unwrap_or(0);
+                    let transfer_error = error
+                        .clone()
+                        .or_else(|| (!failed.is_empty()).then(|| failed.join("; ")));
                     if let Some(transfer) = self
                         .state
                         .sftp_transfers
                         .iter_mut()
                         .find(|transfer| transfer.id == transfer_id)
                     {
-                        transfer.status = if error.is_some() {
+                        transfer.status = if transfer_error.is_some() {
                             crate::state::TransferStatus::Failed
                         } else {
                             crate::state::TransferStatus::Done
                         };
-                        transfer.error = error
-                            .as_deref()
-                            .map(|error| crate::i18n::backend_error(lang, error));
+                        transfer.error = transfer_error;
                     }
                     if let Some(error) = error {
-                        let error = crate::i18n::backend_error(lang, &error);
                         log_scoped(
                             &mut self.state,
                             host_id,
@@ -1021,23 +1109,63 @@ impl TermGateApp {
                             },
                         );
                         self.notify(ctx, error);
-                    } else {
+                    } else if !failed.is_empty() {
+                        let detail = failed.join("; ");
                         log_scoped(
                             &mut self.state,
                             host_id,
-                            LogLevel::Info,
+                            LogLevel::Error,
                             if lang.is_zh() {
-                                format!("传输完成：{file}")
+                                format!("传输完成但有 {} 个文件失败：{detail}", failed.len())
                             } else {
-                                format!("Transfer complete: {file}")
+                                format!(
+                                    "Transfer finished with {} failed file(s): {detail}",
+                                    failed.len()
+                                )
                             },
                         );
+                        self.notify(
+                            ctx,
+                            if lang.is_zh() {
+                                format!("部分文件传输失败：{detail}")
+                            } else {
+                                format!("Some files failed to transfer: {detail}")
+                            },
+                        );
+                    } else {
+                        let mut message = if lang.is_zh() {
+                            if files > 1 {
+                                format!("传输完成：{file}（{files} 个文件）")
+                            } else {
+                                format!("传输完成：{file}")
+                            }
+                        } else if files > 1 {
+                            format!("Transfer complete: {file} ({files} files)")
+                        } else {
+                            format!("Transfer complete: {file}")
+                        };
+                        if skipped > 0 {
+                            if lang.is_zh() {
+                                message.push_str(&format!("，跳过 {skipped} 个已存在项"));
+                            } else {
+                                message.push_str(&format!(", skipped {skipped} existing item(s)"));
+                            }
+                        }
+                        log_scoped(&mut self.state, host_id, LogLevel::Info, message.clone());
+                        if skipped > 0 {
+                            self.notify(ctx, message);
+                        }
                         if let Some((host_id, remote)) = upload_target {
                             self.state.sftp_invalidate_path(host_id, &remote);
                         }
-                        self.sftp_list_active();
+                        if let Some(host_id) = host_id
+                            && self.state.sftp_is_connected(host_id)
+                        {
+                            self.sftp_list_for_host(host_id);
+                        }
                     }
                 }
+                Event::ShutdownDone => {}
                 Event::UpdateChecked { request_id, result } => {
                     let Some(manual) = (match &self.update {
                         UpdateUiState::Checking {
@@ -1178,7 +1306,7 @@ impl TermGateApp {
         }
         let attempts = self.reconnects.get(&tab_id).map_or(0, |plan| plan.attempts) + 1;
         let delay = reconnect_delay(attempts);
-        let now = ctx.input(|input| input.time);
+        let now = self.now();
         self.reconnects.insert(
             tab_id,
             ReconnectPlan {
@@ -1251,7 +1379,7 @@ impl TermGateApp {
             return;
         }
 
-        let now = ctx.input(|input| input.time);
+        let now = self.now();
         let due: Vec<(u64, HostId)> = self
             .reconnects
             .iter()
@@ -1311,7 +1439,12 @@ impl TermGateApp {
                     format!("Reconnecting to {alias} (attempt {attempts})")
                 },
             );
-            self.core.send(Command::Connect { tab_id, host });
+            let jumps = self.resolved_jumps(&host);
+            self.core.send(Command::Connect {
+                tab_id,
+                host,
+                jumps,
+            });
         }
 
         if let Some(next) = self
@@ -1324,27 +1457,14 @@ impl TermGateApp {
         }
     }
 
-    fn sync_sftp(&mut self) {
-        let active = self.state.panel_host().map(|host| host.id);
-        if self.state.sftp_host.is_some() && self.state.sftp_host != active {
-            if let Some(old_host) = self.state.sftp_host {
-                self.state.sftp_invalidate_host(old_host);
-            }
-            self.state.sftp_host = None;
-            self.state.sftp_path = "/".into();
-            self.state.sftp_entries.clear();
-            self.state.sftp_selected = None;
-            self.state.sftp_confirm_delete = None;
-            self.state.sftp_error = None;
-            self.state.sftp_loading = false;
-        }
-    }
-
-    fn sync_sftp_expanded(&mut self, ctx: &egui::Context) {
-        let Some(host_id) = self.state.sftp_host else {
+    fn sync_sftp_expanded(&mut self) {
+        let Some(host_id) = self.state.panel_host().map(|host| host.id) else {
             return;
         };
-        let now = ctx.input(|input| input.time);
+        if !self.state.sftp_is_connected(host_id) {
+            return;
+        }
+        let now = self.now();
         let paths: Vec<String> = self
             .state
             .sftp_expanded
@@ -1454,9 +1574,6 @@ impl TermGateApp {
     }
 
     fn sftp_list(&mut self, host_id: HostId, path: String) {
-        self.state.sftp_loading = true;
-        self.state.sftp_error = None;
-        self.state.sftp_host = Some(host_id);
         let Some(host) = self
             .state
             .hosts
@@ -1464,24 +1581,29 @@ impl TermGateApp {
             .find(|host| host.id == host_id)
             .cloned()
         else {
-            self.state.sftp_loading = false;
             return;
         };
         if host.auth == termgate_core::model::AuthKind::Password
             && host.password.as_deref().is_none_or(str::is_empty)
         {
-            self.state.sftp_loading = false;
-            self.state.sftp_error = Some(
-                self.state
-                    .settings
-                    .language
-                    .text(
-                        "需要先输入密码才能使用 SFTP",
-                        "A password is required before using SFTP",
-                    )
-                    .into(),
-            );
+            let error = self
+                .state
+                .settings
+                .language
+                .text(
+                    "需要先输入密码才能使用 SFTP",
+                    "A password is required before using SFTP",
+                )
+                .to_owned();
+            let state = self.state.sftp_host_state_mut(host_id);
+            state.loading = false;
+            state.error = Some(error);
             return;
+        }
+        {
+            let state = self.state.sftp_host_state_mut(host_id);
+            state.loading = true;
+            state.error = None;
         }
         self.state.sftp_requests.retain(|_, route| {
             !(route.host_id == host_id && route.kind == SftpRequestKind::Current)
@@ -1502,12 +1624,65 @@ impl TermGateApp {
         });
     }
 
-    fn sftp_list_active(&mut self) {
-        let Some(host_id) = self.state.panel_host().map(|host| host.id) else {
+    fn sftp_list_for_host(&mut self, host_id: HostId) {
+        let Some(path) = self
+            .state
+            .sftp_host_state(host_id)
+            .map(|state| state.path.clone())
+        else {
             return;
         };
-        let path = self.state.sftp_path.clone();
         self.sftp_list(host_id, path);
+    }
+
+    fn sftp_list_active(&mut self) {
+        if let Some(host_id) = self.state.panel_host().map(|host| host.id) {
+            self.sftp_list_for_host(host_id);
+        }
+    }
+
+    fn clear_sftp_expansion(&mut self, host_id: HostId) {
+        self.state
+            .sftp_expanded
+            .retain(|(host, _)| *host != host_id);
+        self.state.sftp_requests.retain(|_, route| {
+            !(route.host_id == host_id && route.kind == SftpRequestKind::Expand)
+        });
+    }
+
+    fn navigate_sftp_to(&mut self, host_id: HostId, raw_path: &str) {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let candidate = if trimmed.starts_with('/') {
+            trimmed.to_owned()
+        } else {
+            format!("/{trimmed}")
+        };
+        let path = match normalize_remote_path(&candidate) {
+            Ok(path) => path,
+            Err(error) => {
+                self.state.sftp_host_state_mut(host_id).error = Some(error.to_string());
+                return;
+            }
+        };
+        let current = self
+            .state
+            .sftp_host_state(host_id)
+            .map(|state| state.path.clone())
+            .unwrap_or_else(|| "/".into());
+        if path == current {
+            let state = self.state.sftp_host_state_mut(host_id);
+            state.path_input = path;
+            state.selected = None;
+            state.confirm_delete = None;
+            state.name.clear();
+            return;
+        }
+        self.clear_sftp_expansion(host_id);
+        self.state.sftp_navigate_to(host_id, path);
+        self.sftp_list_for_host(host_id);
     }
 
     fn apply_sftp(&mut self, action: views::panel::SftpAction, ctx: &egui::Context) {
@@ -1518,16 +1693,26 @@ impl TermGateApp {
                 let Some(host) = self.sftp_host(ctx) else {
                     return;
                 };
-                self.state.sftp_invalidate_host(host.id);
-                self.state.sftp_host = Some(host.id);
-                self.state.sftp_path = "/".into();
-                self.state.sftp_entries.clear();
-                self.state.sftp_selected = None;
-                self.state.sftp_error = None;
+                let host_id = host.id;
+                self.state.sftp_disconnect_host(host_id);
+                self.state.sftp_reset_for_connect(host_id);
+                self.state.sftp_requests.retain(|_, route| {
+                    !(route.host_id == host_id && route.kind == SftpRequestKind::Current)
+                });
+                let request_id = self.state.next_sftp_request();
+                self.state.sftp_requests.insert(
+                    request_id,
+                    SftpRequestRoute {
+                        host_id,
+                        path: "/".into(),
+                        kind: SftpRequestKind::Current,
+                    },
+                );
+                let jumps = self.resolved_jumps(&host);
                 let lang = self.state.settings.language;
                 let alias = host.alias.clone();
                 self.state.log_host(
-                    host.id,
+                    host_id,
                     LogLevel::Info,
                     if lang.is_zh() {
                         format!("正在打开 SFTP 会话：{alias}")
@@ -1535,33 +1720,71 @@ impl TermGateApp {
                         format!("Opening SFTP session: {alias}")
                     },
                 );
-                self.sftp_list(host.id, "/".into());
+                self.core.send(Command::SftpOpen {
+                    request_id,
+                    host,
+                    jumps,
+                    path: "/".into(),
+                });
+            }
+            SftpAction::Disconnect => {
+                let Some(host) = self.state.panel_host().cloned() else {
+                    return;
+                };
+                let host_id = host.id;
+                self.core.send(Command::SftpDisconnect { host_id });
+                self.state.sftp_disconnect_host(host_id);
+                let lang = self.state.settings.language;
+                self.state.log_host(
+                    host_id,
+                    LogLevel::Info,
+                    if lang.is_zh() {
+                        format!("已断开 SFTP 连接：{}", host.alias)
+                    } else {
+                        format!("Disconnected SFTP session: {}", host.alias)
+                    },
+                );
             }
             SftpAction::Refresh => {
-                let now = ctx.input(|input| input.time);
+                let now = self.now();
                 if let Some(host_id) = self.state.panel_host().map(|host| host.id) {
-                    let path = self.state.sftp_path.clone();
-                    self.state.sftp_prune_expired_expanded(host_id, now);
-                    self.state.sftp_cache.remove(&(host_id, path));
+                    if let Some(path) = self
+                        .state
+                        .sftp_host_state(host_id)
+                        .map(|state| state.path.clone())
+                    {
+                        self.state.sftp_prune_expired_expanded(host_id, now);
+                        self.state.sftp_cache.remove(&(host_id, path));
+                    }
+                    self.sftp_list_for_host(host_id);
                 }
-                self.sftp_list_active();
+            }
+            SftpAction::Back => {
+                let Some(host_id) = self.state.panel_host().map(|host| host.id) else {
+                    return;
+                };
+                if self.state.sftp_go_back(host_id).is_some() {
+                    self.clear_sftp_expansion(host_id);
+                    self.sftp_list_for_host(host_id);
+                }
+            }
+            SftpAction::Forward => {
+                let Some(host_id) = self.state.panel_host().map(|host| host.id) else {
+                    return;
+                };
+                if self.state.sftp_go_forward(host_id).is_some() {
+                    self.clear_sftp_expansion(host_id);
+                    self.sftp_list_for_host(host_id);
+                }
             }
             SftpAction::Navigate(path) => {
-                if let Some(host_id) = self.state.panel_host().map(|host| host.id) {
-                    self.state
-                        .sftp_expanded
-                        .retain(|(host, _)| *host != host_id);
-                    self.state.sftp_requests.retain(|_, route| {
-                        !(route.host_id == host_id && route.kind == SftpRequestKind::Expand)
-                    });
-                }
-                self.state.sftp_path = path;
-                self.state.sftp_selected = None;
-                self.state.sftp_confirm_delete = None;
-                self.sftp_list_active();
+                let Some(host_id) = self.state.panel_host().map(|host| host.id) else {
+                    return;
+                };
+                self.navigate_sftp_to(host_id, &path);
             }
             SftpAction::ToggleExpand { path } => {
-                let Some(host_id) = self.state.sftp_host else {
+                let Some(host_id) = self.state.panel_host().map(|host| host.id) else {
                     return;
                 };
                 let key = (host_id, path.clone());
@@ -1569,7 +1792,7 @@ impl TermGateApp {
                     self.state.sftp_collapse(host_id, &path);
                 } else {
                     self.state.sftp_expanded.insert(key);
-                    let now = ctx.input(|input| input.time);
+                    let now = self.now();
                     self.ensure_sftp_dir(host_id, path, now);
                 }
             }
@@ -1577,6 +1800,9 @@ impl TermGateApp {
                 let Some(host) = self.sftp_host(ctx) else {
                     return;
                 };
+                if !self.state.sftp_is_connected(host.id) {
+                    return;
+                }
                 let file = local
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -1596,6 +1822,9 @@ impl TermGateApp {
                 let Some(host) = self.sftp_host(ctx) else {
                     return;
                 };
+                if !self.state.sftp_is_connected(host.id) {
+                    return;
+                }
                 let transfer_id = self.state.add_transfer(remote.clone(), host.id);
                 self.core.send(Command::SftpDownload {
                     transfer_id,
@@ -1608,8 +1837,11 @@ impl TermGateApp {
                 let Some(host) = self.sftp_host(ctx) else {
                     return;
                 };
+                if !self.state.sftp_is_connected(host.id) {
+                    return;
+                }
                 let request_id = self.state.next_sftp_request();
-                self.state.sftp_loading = true;
+                self.state.sftp_host_state_mut(host.id).loading = true;
                 self.state.sftp_op_targets.insert(
                     request_id,
                     SftpOpTarget {
@@ -1628,8 +1860,11 @@ impl TermGateApp {
                 let Some(host) = self.sftp_host(ctx) else {
                     return;
                 };
+                if !self.state.sftp_is_connected(host.id) {
+                    return;
+                }
                 let request_id = self.state.next_sftp_request();
-                self.state.sftp_loading = true;
+                self.state.sftp_host_state_mut(host.id).loading = true;
                 self.state.sftp_op_targets.insert(
                     request_id,
                     SftpOpTarget {
@@ -1649,8 +1884,11 @@ impl TermGateApp {
                 let Some(host) = self.sftp_host(ctx) else {
                     return;
                 };
+                if !self.state.sftp_is_connected(host.id) {
+                    return;
+                }
                 let request_id = self.state.next_sftp_request();
-                self.state.sftp_loading = true;
+                self.state.sftp_host_state_mut(host.id).loading = true;
                 self.state.sftp_op_targets.insert(
                     request_id,
                     SftpOpTarget {
@@ -1698,7 +1936,11 @@ impl TermGateApp {
                     format!("Starting tunnel: {label}")
                 },
             );
-            self.core.send(Command::TunnelStart { host, tunnel });
+            self.core.send(Command::TunnelStart {
+                jumps: self.resolved_jumps(&host),
+                host,
+                tunnel,
+            });
             self.notify(
                 ctx,
                 self.state
@@ -2242,7 +2484,7 @@ impl TermGateApp {
         self.update_dialog(ctx);
 
         if let Some(toast) = &self.toast {
-            let now = ctx.input(|input| input.time);
+            let now = self.now();
             if now - toast.created > 3.2 {
                 self.toast = None;
             } else {
@@ -2611,6 +2853,7 @@ impl TermGateApp {
                         Ok(()) => {
                             let _ = self.state.save();
                             self.update_dialog_open = false;
+                            self.exiting = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         Err(error) => {
@@ -2766,13 +3009,38 @@ fn reconnect_delay(attempts: u32) -> f64 {
 }
 
 impl eframe::App for TermGateApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tray.set_zh(self.state.settings.language.is_zh());
+        if self.tray.take_exit_request() {
+            self.exiting = true;
+        }
+        if self.tray.take_show_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+        if self.exiting {
+            if !self.exit_close_sent {
+                self.exit_close_sent = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if self.tray.supported() && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return;
+        }
+
+        self.handle_events(ctx);
+        self.process_reconnects(ctx);
+        self.sync_sftp_expanded();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-
-        self.handle_events(&ctx);
-        self.process_reconnects(&ctx);
-        self.sync_sftp();
-        self.sync_sftp_expanded(&ctx);
 
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::N)) {
             self.host_form = Some(views::host_form::HostForm::new(self.state.groups.clone()));
@@ -2788,6 +3056,11 @@ impl eframe::App for TermGateApp {
         self.right_panel(ui, &ctx);
         self.central(ui);
         self.dialogs(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.tray.remove();
+        self.core.shutdown();
     }
 }
 

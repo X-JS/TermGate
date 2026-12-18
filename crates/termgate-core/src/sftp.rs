@@ -1,7 +1,6 @@
 //! SFTP operations used by the GUI: listing, remote mutations, upload/download.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use russh_sftp::client::SftpSession;
@@ -11,8 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
-use crate::model::Host;
-use crate::ssh::{self, SshError};
+use crate::ssh::SshError;
 
 #[derive(Debug, Error)]
 pub enum SftpError {
@@ -51,29 +49,26 @@ pub struct TransferProgress {
     pub total: u64,
 }
 
-pub async fn list(
-    host: &Host,
-    path: &str,
-    known_hosts: PathBuf,
-    timeout: Duration,
-) -> Result<Vec<RemoteEntry>, SftpError> {
+#[derive(Clone, Debug, Default)]
+pub struct TransferSummary {
+    pub bytes: u64,
+    pub files: usize,
+    pub skipped: usize,
+    pub failed: Vec<String>,
+}
+
+pub async fn list(sftp: &SftpSession, path: &str) -> Result<Vec<RemoteEntry>, SftpError> {
     let path = normalize_remote_path(path)?;
-    let connection = ssh::connect(host, known_hosts, timeout).await?;
-    let sftp = connection.open_sftp().await?;
     let entries = sftp.read_dir(&path).await?;
     let mut result = Vec::new();
     for entry in entries {
         let metadata = entry.metadata();
-        let name = entry.file_name();
+        let name = entry.file_name().to_string();
         if name == "." || name == ".." {
             continue;
         }
         let is_dir = entry.file_type().is_dir();
-        let entry_path = if path == "/" {
-            format!("/{name}")
-        } else {
-            format!("{}/{}", path.trim_end_matches('/'), name)
-        };
+        let entry_path = join_remote_path(&path, &name);
         let mode = format!(
             "{}{}",
             if is_dir { "d" } else { "-" },
@@ -104,28 +99,13 @@ pub async fn list(
     Ok(result)
 }
 
-pub async fn create_dir(
-    host: &Host,
-    path: &str,
-    known_hosts: PathBuf,
-    timeout: Duration,
-) -> Result<(), SftpError> {
-    let connection = ssh::connect(host, known_hosts, timeout).await?;
-    let sftp = connection.open_sftp().await?;
+pub async fn create_dir(sftp: &SftpSession, path: &str) -> Result<(), SftpError> {
     sftp.create_dir(normalize_remote_path(path)?).await?;
     Ok(())
 }
 
-pub async fn remove(
-    host: &Host,
-    path: &str,
-    is_dir: bool,
-    known_hosts: PathBuf,
-    timeout: Duration,
-) -> Result<(), SftpError> {
+pub async fn remove(sftp: &SftpSession, path: &str, is_dir: bool) -> Result<(), SftpError> {
     let path = normalize_remote_path(path)?;
-    let connection = ssh::connect(host, known_hosts, timeout).await?;
-    let sftp = connection.open_sftp().await?;
     if is_dir {
         sftp.remove_dir(&path).await?;
     } else {
@@ -134,15 +114,7 @@ pub async fn remove(
     Ok(())
 }
 
-pub async fn rename(
-    host: &Host,
-    old: &str,
-    new: &str,
-    known_hosts: PathBuf,
-    timeout: Duration,
-) -> Result<(), SftpError> {
-    let connection = ssh::connect(host, known_hosts, timeout).await?;
-    let sftp = connection.open_sftp().await?;
+pub async fn rename(sftp: &SftpSession, old: &str, new: &str) -> Result<(), SftpError> {
     let old = normalize_remote_path(old)?;
     let new = normalize_remote_path(new)?;
     sftp.rename(old, new).await?;
@@ -150,18 +122,14 @@ pub async fn rename(
 }
 
 pub async fn upload(
-    host: &Host,
+    sftp: &SftpSession,
     local: PathBuf,
     remote: &str,
-    known_hosts: PathBuf,
-    timeout: Duration,
     progress: mpsc::UnboundedSender<TransferProgress>,
     cancel: CancellationToken,
-) -> Result<u64, SftpError> {
+) -> Result<TransferSummary, SftpError> {
     let remote_root = normalize_remote_path(remote)?;
-    let connection = ssh::connect(host, known_hosts, timeout).await?;
-    let sftp = connection.open_sftp().await?;
-    let mut total = 0;
+    let mut summary = TransferSummary::default();
 
     if local.is_dir() {
         for entry in WalkDir::new(&local).into_iter().filter_map(Result::ok) {
@@ -181,59 +149,187 @@ pub async fn upload(
                 relative.to_string_lossy().replace('\\', "/")
             );
             if entry.file_type().is_dir() {
-                ensure_remote_dir(&sftp, &remote_path).await?;
+                ensure_remote_dir(sftp, &remote_path).await?;
             } else if entry.file_type().is_file() {
                 if let Some(parent) = Path::new(&remote_path).parent() {
-                    ensure_remote_dir(&sftp, &parent.to_string_lossy()).await?;
+                    ensure_remote_dir(sftp, &parent.to_string_lossy()).await?;
                 }
-                total += upload_file(&sftp, entry.path(), &remote_path, &progress, &cancel).await?;
+                summary.bytes +=
+                    upload_file(sftp, entry.path(), &remote_path, &progress, &cancel).await?;
+                summary.files += 1;
             }
         }
     } else {
-        total += upload_file(&sftp, &local, &remote_root, &progress, &cancel).await?;
+        summary.bytes += upload_file(sftp, &local, &remote_root, &progress, &cancel).await?;
+        summary.files += 1;
     }
-    Ok(total)
+    Ok(summary)
 }
 
 pub async fn download(
-    host: &Host,
+    sftp: &SftpSession,
     remote: &str,
     local: PathBuf,
-    known_hosts: PathBuf,
-    timeout: Duration,
     progress: mpsc::UnboundedSender<TransferProgress>,
     cancel: CancellationToken,
-) -> Result<u64, SftpError> {
+) -> Result<TransferSummary, SftpError> {
     let remote = normalize_remote_path(remote)?;
-    let connection = ssh::connect(host, known_hosts, timeout).await?;
-    let sftp = connection.open_sftp().await?;
-    let mut remote_file = sftp.open(&remote).await?;
+    let metadata = sftp.symlink_metadata(&remote).await?;
+    if metadata.file_type().is_symlink() {
+        return Err(SftpError::Sftp("不跟随符号链接".into()));
+    }
+    if !metadata.file_type().is_dir() {
+        if tokio::fs::try_exists(&local).await.unwrap_or(false) {
+            return Ok(TransferSummary {
+                skipped: 1,
+                ..TransferSummary::default()
+            });
+        }
+        if let Some(parent) = local.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let bytes = download_file(sftp, &remote, &local, &progress, &cancel).await?;
+        return Ok(TransferSummary {
+            bytes,
+            files: 1,
+            skipped: 0,
+            failed: Vec::new(),
+        });
+    }
+
+    tokio::fs::create_dir_all(&local).await?;
+    let mut summary = TransferSummary::default();
+    let mut stack = vec![(remote, local)];
+    while let Some((remote_dir, local_dir)) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err(SftpError::Cancelled);
+        }
+        let entries = match sftp.read_dir(&remote_dir).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                summary.failed.push(format!("{remote_dir}: {error}"));
+                continue;
+            }
+        };
+        for entry in entries {
+            if cancel.is_cancelled() {
+                return Err(SftpError::Cancelled);
+            }
+            let name = entry.file_name().to_string();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let remote_path = join_remote_path(&remote_dir, &name);
+            let local_path = local_dir.join(&name);
+            if entry.file_type().is_symlink() {
+                summary.skipped += 1;
+                continue;
+            }
+            if entry.file_type().is_dir() {
+                if let Err(error) = tokio::fs::create_dir_all(&local_path).await {
+                    summary.failed.push(format!("{remote_path}: {error}"));
+                    continue;
+                }
+                stack.push((remote_path, local_path));
+            } else if entry.file_type().is_file() {
+                match tokio::fs::try_exists(&local_path).await {
+                    Ok(true) => {
+                        summary.skipped += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        summary.failed.push(format!("{remote_path}: {error}"));
+                        continue;
+                    }
+                    Ok(false) => {}
+                }
+                match download_file(sftp, &remote_path, &local_path, &progress, &cancel).await {
+                    Ok(bytes) => {
+                        summary.bytes += bytes;
+                        summary.files += 1;
+                    }
+                    Err(SftpError::Cancelled) => return Err(SftpError::Cancelled),
+                    Err(error) => summary.failed.push(format!("{remote_path}: {error}")),
+                }
+            } else {
+                summary.skipped += 1;
+            }
+        }
+    }
+    Ok(summary)
+}
+
+async fn download_file(
+    sftp: &SftpSession,
+    remote: &str,
+    local: &Path,
+    progress: &mpsc::UnboundedSender<TransferProgress>,
+    cancel: &CancellationToken,
+) -> Result<u64, SftpError> {
+    let mut remote_file = sftp.open(remote).await?;
     let metadata = remote_file.metadata().await?;
     let total = metadata.len();
     if let Some(parent) = local.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let mut local_file = tokio::fs::File::create(&local).await?;
+    let temp = temp_path(local);
+    let mut local_file = match tokio::fs::File::create(&temp).await {
+        Ok(file) => file,
+        Err(error) => return Err(error.into()),
+    };
     let mut buffer = vec![0u8; 64 * 1024];
     let mut transferred = 0;
     loop {
         if cancel.is_cancelled() {
+            drop(local_file);
+            let _ = tokio::fs::remove_file(&temp).await;
             return Err(SftpError::Cancelled);
         }
-        let read = remote_file.read(&mut buffer).await?;
+        let read = match remote_file.read(&mut buffer).await {
+            Ok(read) => read,
+            Err(error) => {
+                drop(local_file);
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(error.into());
+            }
+        };
         if read == 0 {
             break;
         }
-        local_file.write_all(&buffer[..read]).await?;
+        if let Err(error) = local_file.write_all(&buffer[..read]).await {
+            drop(local_file);
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(error.into());
+        }
         transferred += read as u64;
         let _ = progress.send(TransferProgress {
-            file: remote.clone(),
+            file: remote.to_owned(),
             transferred,
             total,
         });
     }
-    local_file.flush().await?;
+    if let Err(error) = local_file.flush().await {
+        drop(local_file);
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(error.into());
+    }
+    drop(local_file);
+    if let Err(error) = tokio::fs::rename(&temp, local).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(error.into());
+    }
     Ok(transferred)
+}
+
+fn temp_path(local: &Path) -> PathBuf {
+    match local.file_name() {
+        Some(name) => {
+            let mut temp_name = name.to_os_string();
+            temp_name.push(".termgate-part");
+            local.with_file_name(temp_name)
+        }
+        None => local.with_extension("termgate-part"),
+    }
 }
 
 async fn upload_file(
@@ -283,6 +379,14 @@ async fn ensure_remote_dir(sftp: &SftpSession, path: &str) -> Result<(), SftpErr
     Ok(())
 }
 
+fn join_remote_path(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{}", dir.trim_end_matches('/'), name)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
@@ -304,6 +408,22 @@ mod tests {
             "/etc/passwd"
         );
         assert_eq!(normalize_remote_path("/").unwrap(), "/");
+    }
+
+    #[test]
+    fn remote_child_paths_handle_root() {
+        assert_eq!(join_remote_path("/", "a"), "/a");
+        assert_eq!(join_remote_path("/a", "b"), "/a/b");
+        assert_eq!(join_remote_path("/a/", "b"), "/a/b");
+    }
+
+    #[test]
+    fn temp_download_path_is_sibling_of_target() {
+        let target = PathBuf::from("/tmp/dir/file.txt");
+        assert_eq!(
+            temp_path(&target),
+            PathBuf::from("/tmp/dir/file.txt.termgate-part")
+        );
     }
 }
 

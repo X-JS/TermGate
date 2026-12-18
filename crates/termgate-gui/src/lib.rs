@@ -3,6 +3,7 @@ pub mod i18n;
 pub mod mock;
 pub mod state;
 pub mod theme;
+pub mod tray;
 pub mod views;
 
 pub fn run() -> eframe::Result {
