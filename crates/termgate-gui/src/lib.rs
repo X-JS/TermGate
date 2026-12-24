@@ -7,6 +7,9 @@ pub mod tray;
 pub mod views;
 
 pub fn run() -> eframe::Result {
+    if !tray::acquire_single_instance() {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 880.0])

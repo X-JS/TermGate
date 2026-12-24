@@ -2131,7 +2131,7 @@ impl TermGateApp {
                         }
                         let transfers_open = self.state.transfer_list_open;
                         let transfers_text =
-                            RichText::new(lang.text("传输列表", "Transfers")).size(scaled(11.5));
+                            RichText::new(lang.text("传输", "Transfers")).size(scaled(11.5));
                         let mut transfers_button = egui::Button::new(transfers_text);
                         if transfers_open {
                             transfers_button = transfers_button.fill(ui_accent_soft());
@@ -2149,7 +2149,7 @@ impl TermGateApp {
                             .add_sized(
                                 [scaled(84.0), scaled(30.0)],
                                 egui::Button::new(
-                                    RichText::new(lang.text("分组管理", "Groups"))
+                                    RichText::new(lang.text("分组", "Groups"))
                                         .size(scaled(11.5)),
                                 ),
                             )
