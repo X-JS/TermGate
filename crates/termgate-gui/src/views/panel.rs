@@ -647,7 +647,16 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                                         RichText::new("·").size(scaled(11.0)).color(ui_faint()),
                                     );
                                 }
-                                let label = RichText::new(&entry.name)
+                                let spacing = ui.spacing().item_spacing.x;
+                                let reserved = mtime_col
+                                    + size_col
+                                    + spacing * 2.0
+                                    + ui.spacing().button_padding.x * 2.0;
+                                let max_name_width =
+                                    (ui.available_width() - reserved).max(scaled(24.0));
+                                let display_name =
+                                    truncate_file_name(ui, &entry.name, 11.0, max_name_width);
+                                let label = RichText::new(display_name)
                                     .size(scaled(11.0))
                                     .color(if entry.is_dir { ui_text() } else { ui_muted() });
                                 let response = ui.selectable_label(is_selected, label);
@@ -1080,6 +1089,57 @@ fn sftp_column_label(ui: &mut egui::Ui, text: &str, width: f32, color: egui::Col
             );
         },
     );
+}
+
+fn truncate_file_name(ui: &egui::Ui, name: &str, font_size: f32, max_width: f32) -> String {
+    let font = egui::FontId::proportional(scaled(font_size));
+    truncate_file_name_with(name, max_width, |text| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
+            .rect
+            .width()
+    })
+}
+
+fn truncate_file_name_with(name: &str, max_width: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(name) <= max_width {
+        return name.to_owned();
+    }
+    let (stem, extension) = match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name, ""),
+    };
+    let stem_chars: Vec<char> = stem.chars().collect();
+    let mut keep_total = stem_chars.len().saturating_sub(1);
+    loop {
+        let head_len = keep_total.div_ceil(2);
+        let tail_len = keep_total / 2;
+        let mut candidate = String::new();
+        candidate.extend(stem_chars[..head_len].iter().copied());
+        candidate.push_str("...");
+        candidate.extend(stem_chars[stem_chars.len() - tail_len..].iter().copied());
+        candidate.push_str(extension);
+        if measure(&candidate) <= max_width {
+            return candidate;
+        }
+        if keep_total == 0 {
+            break;
+        }
+        keep_total -= 1;
+    }
+    let mut end = name.len();
+    while end > 0 {
+        let text = format!("{}...", &name[..end]);
+        if measure(&text) <= max_width {
+            return text;
+        }
+        end = name[..end]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+    }
+    "...".to_owned()
 }
 
 fn join_remote(base: &str, name: &str) -> String {
@@ -1876,5 +1936,26 @@ mod tests {
             rows.iter()
                 .any(|row| matches!(&row.kind, SftpTreeKind::Loading))
         );
+    }
+
+    #[test]
+    fn long_file_names_truncate_and_keep_extension() {
+        let measure = |text: &str| text.chars().count() as f32 * 10.0;
+        let name = "35752e4b78d94558ac0d247566cbbab5e0f4fKbTq.png";
+        let shown = truncate_file_name_with(name, 140.0, measure);
+        assert_eq!(shown, "3575...bTq.png");
+        assert!(!shown.contains(' '));
+        assert!(measure(&shown) <= 140.0);
+
+        assert_eq!(
+            truncate_file_name_with("short.txt", 140.0, measure),
+            "short.txt"
+        );
+
+        let no_ext = truncate_file_name_with("abcdefghijklmnopqrstuvwxyz", 80.0, measure);
+        assert!(no_ext.contains("..."));
+        assert!(no_ext.starts_with('a'));
+        assert!(no_ext.ends_with('z'));
+        assert!(measure(&no_ext) <= 80.0);
     }
 }

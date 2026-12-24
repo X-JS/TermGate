@@ -290,9 +290,10 @@ impl TermGateApp {
                 format!("Connecting to {} ({})", host.alias, host.endpoint())
             },
         );
-        self.state
-            .terminals
-            .insert(tab_id, crate::state::TerminalBuffer::new(100, 30));
+        self.state.terminals.insert(
+            tab_id,
+            crate::state::TerminalBuffer::with_scrollback(100, 30, self.state.settings.scrollback),
+        );
         let jumps = self.resolved_jumps(&host);
         self.core.send(Command::Connect {
             tab_id,
