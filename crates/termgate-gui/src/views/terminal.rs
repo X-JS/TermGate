@@ -178,6 +178,21 @@ fn terminal_for(
         action.resize = Some((tab_id, cols, rows));
     }
 
+    let scroll_delta = if response.hovered() {
+        ui.input_mut(|input| {
+            let delta = input.smooth_scroll_delta.y;
+            if delta != 0.0 {
+                input.smooth_scroll_delta.y = 0.0;
+            }
+            delta
+        })
+    } else {
+        0.0
+    };
+    if scroll_delta != 0.0 {
+        buffer.scroll_by_pixels(scroll_delta, cell_h);
+    }
+
     if response.clicked() {
         ui.memory_mut(|memory| memory.request_focus(response.id));
     }
@@ -199,14 +214,46 @@ fn terminal_for(
         let events = ui.input(|input| input.events.clone());
         let mut bytes = Vec::new();
         for event in events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = &event
+            {
+                if modifiers.shift && !modifiers.ctrl {
+                    match key {
+                        egui::Key::PageUp => {
+                            buffer.scroll_by_rows(rows as isize);
+                            continue;
+                        }
+                        egui::Key::PageDown => {
+                            buffer.scroll_by_rows(-(rows as isize));
+                            continue;
+                        }
+                        egui::Key::Home => {
+                            buffer.scroll_to_top();
+                            continue;
+                        }
+                        egui::Key::End => {
+                            buffer.scroll_to_bottom();
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             encode_event(&event, &mut bytes);
         }
         if !bytes.is_empty() {
+            buffer.scroll_to_bottom();
             action.input = Some((tab_id, bytes));
         }
     }
 
     let screen = buffer.parser.screen();
+    let scroll_offset = screen.scrollback();
+    let scrollback_len = screen.scrollback_len();
     for row in 0..rows {
         for col in 0..cols {
             let Some(cell) = screen.cell(row, col) else {
@@ -243,7 +290,11 @@ fn terminal_for(
     if host.status == HostStatus::Connected && !remote_hidden {
         ui.ctx().request_repaint_after(CURSOR_REPAINT_INTERVAL);
     }
-    if cursor_visible(host.status, remote_hidden, time) && cursor_row < rows && cursor_col < cols {
+    if scroll_offset == 0
+        && cursor_visible(host.status, remote_hidden, time)
+        && cursor_row < rows
+        && cursor_col < cols
+    {
         let center = pos2(
             inner.left() + (cursor_col as f32 + 0.5) * cell_w,
             inner.top() + (cursor_row as f32 + 0.5) * cell_h,
@@ -259,6 +310,15 @@ fn terminal_for(
         FontId::monospace(scaled(9.0)),
         ui_faint(),
     );
+    if scroll_offset > 0 {
+        painter.text(
+            pos2(rect.right() - 12.0, rect.top() + 10.0),
+            Align2::RIGHT_TOP,
+            format!("↑ {scroll_offset} / {scrollback_len}"),
+            FontId::monospace(scaled(9.5)),
+            ui_muted(),
+        );
+    }
 
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Text);

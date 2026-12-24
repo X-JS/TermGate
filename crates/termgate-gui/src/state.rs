@@ -234,24 +234,75 @@ pub struct TerminalBuffer {
     pub cols: u16,
     pub rows: u16,
     pub last_sent: (u16, u16),
+    scroll_accum: f32,
 }
 
 impl TerminalBuffer {
     pub fn new(cols: u16, rows: u16) -> Self {
+        Self::with_scrollback(cols, rows, 10_000)
+    }
+
+    pub fn with_scrollback(cols: u16, rows: u16, scrollback: usize) -> Self {
         Self {
             parser: vt100::Parser::new(
                 std::num::NonZeroU16::new(rows.max(1)).expect("rows"),
                 std::num::NonZeroU16::new(cols.max(1)).expect("cols"),
-                10_000,
+                scrollback.max(1),
             ),
             cols,
             rows,
             last_sent: (cols, rows),
+            scroll_accum: 0.0,
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.parser.process(bytes);
+    }
+
+    pub fn scroll_by_rows(&mut self, rows: isize) {
+        if rows == 0 {
+            return;
+        }
+        let screen = self.parser.screen_mut();
+        let current = screen.scrollback();
+        let max = screen.scrollback_len();
+        let next = if rows > 0 {
+            current.saturating_add(rows as usize).min(max)
+        } else {
+            current.saturating_sub(rows.unsigned_abs())
+        };
+        screen.set_scrollback(next);
+        if next != current {
+            self.scroll_accum = 0.0;
+        }
+    }
+
+    pub fn scroll_by_pixels(&mut self, delta_y: f32, row_height: f32) {
+        if delta_y == 0.0 || row_height <= 0.0 {
+            return;
+        }
+        self.scroll_accum += delta_y;
+        let rows = (self.scroll_accum / row_height).trunc() as isize;
+        if rows != 0 {
+            self.scroll_accum -= rows as f32 * row_height;
+            self.scroll_by_rows(rows);
+        }
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        let max = self.parser.screen().scrollback_len();
+        self.parser.screen_mut().set_scrollback(max);
+        self.scroll_accum = 0.0;
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.parser.screen_mut().set_scrollback(0);
+        self.scroll_accum = 0.0;
+    }
+
+    pub fn scrollback(&self) -> usize {
+        self.parser.screen().scrollback()
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -862,7 +913,10 @@ impl AppState {
         self.active_tab = Some(tab_id);
         self.selected_host = Some(host_id);
         self.tabs.push(tab);
-        self.terminals.insert(tab_id, TerminalBuffer::new(100, 30));
+        self.terminals.insert(
+            tab_id,
+            TerminalBuffer::with_scrollback(100, 30, self.settings.scrollback),
+        );
         Some(tab_id)
     }
 
@@ -1332,5 +1386,54 @@ mod tests {
         assert_eq!(back.hosts.len(), state.hosts.len());
         assert_eq!(back.tunnels.len(), state.tunnels.len());
         assert!(back.hosts[0].password.is_none());
+    }
+
+    fn buffer_with_lines(rows: u16, scrollback: usize, lines: usize) -> TerminalBuffer {
+        let mut buffer = TerminalBuffer::with_scrollback(40, rows, scrollback);
+        for i in 0..lines {
+            buffer.feed(format!("line{i:02}\r\n").as_bytes());
+        }
+        buffer
+    }
+
+    #[test]
+    fn terminal_scrollback_shows_older_output() {
+        let mut buffer = buffer_with_lines(5, 100, 30);
+        assert!(buffer.parser.screen().scrollback_len() >= 25);
+        assert!(buffer.parser.screen().contents().contains("line29"));
+
+        buffer.scroll_to_top();
+        let top = buffer.parser.screen().contents();
+        assert!(top.contains("line00"));
+        assert!(!top.contains("line29"));
+
+        buffer.scroll_by_rows(-2);
+        assert_eq!(
+            buffer.scrollback(),
+            buffer.parser.screen().scrollback_len() - 2
+        );
+
+        buffer.scroll_to_bottom();
+        assert_eq!(buffer.scrollback(), 0);
+        assert!(buffer.parser.screen().contents().contains("line29"));
+    }
+
+    #[test]
+    fn terminal_scroll_accumulates_pixel_delta_into_rows() {
+        let mut buffer = buffer_with_lines(5, 100, 30);
+        buffer.scroll_by_pixels(10.0, 10.0);
+        assert_eq!(buffer.scrollback(), 1);
+        buffer.scroll_by_pixels(5.0, 10.0);
+        assert_eq!(buffer.scrollback(), 1);
+        buffer.scroll_by_pixels(5.0, 10.0);
+        assert_eq!(buffer.scrollback(), 2);
+        buffer.scroll_by_pixels(-1000.0, 10.0);
+        assert_eq!(buffer.scrollback(), 0);
+    }
+
+    #[test]
+    fn terminal_scrollback_capacity_uses_configured_limit() {
+        let mut buffer = buffer_with_lines(5, 7, 30);
+        assert_eq!(buffer.parser.screen().scrollback_len(), 7);
     }
 }
