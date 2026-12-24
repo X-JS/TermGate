@@ -42,7 +42,7 @@ cargo run
 
 ## 打包
 
-项目已配置 `cargo-packager` 和 GitHub Actions（`.github/workflows/release.yml`）。
+项目已配置 `cargo-packager` 和 GitHub Actions：正式版使用 `.github/workflows/release.yml`，开发 beta 版使用 `.github/workflows/dev.yml`。
 
 在对应系统本地打包：
 
@@ -59,11 +59,28 @@ cargo packager --release --formats dmg
 cargo packager --release --formats deb,appimage
 ```
 
-推送 `v*` 标签会触发工作流构建三平台安装包、生成 `SHA256SUMS.txt` 并创建 GitHub Release；也可以在 GitHub Actions 页面手动触发 `workflow_dispatch`。当前未配置 Windows/macOS 代码签名，Windows 安装/升级时可能触发 SmartScreen 提示，macOS 首次打开可能需要在系统设置中允许；请确认来源为 GitHub Release 后继续。
+GitHub Actions 发布流程：
+
+- **正式版（`Release`，`.github/workflows/release.yml`）**：推送 `v*` 标签触发，或推送后在 GitHub Actions 页面手动触发 `workflow_dispatch`。工作流会构建 Windows（nsis）、macOS（dmg）、Linux（deb + AppImage）三平台安装包，汇总生成 `SHA256SUMS.txt` 并创建 GitHub Release。当前未配置 Windows/macOS 代码签名，Windows 安装/升级时可能触发 SmartScreen 提示，macOS 首次打开可能需要在系统设置中允许；请确认来源为 GitHub Release 后继续。
+- **开发 beta 版（`Dev Beta`，`.github/workflows/dev.yml`）**：向 `dev` 分支 push 或手动触发 `workflow_dispatch`。构建时自动把 `Cargo.toml` 中的版本改为 `<当前版本>-beta.<运行序号>`（例如 `0.1.8-beta.42`），同样构建三平台安装包，上传为 Actions Artifacts（名称形如 `termgate-0.1.8-beta.42-windows`，保留 14 天），并自动创建一个标记为 Pre-release 的 GitHub Release（标签如 `v0.1.8-beta.42`，附 `SHA256SUMS.txt`）。该预发布不会覆盖正式版，也不会被正式版的更新检查获取；`Release` 工作流会忽略带 `-` 的 beta 标签；同一分支的新构建会取消尚未完成的旧构建。
+
+手动触发命令：
+
+```sh
+# 正式版：
+# 1. 在 dev 分支把 Cargo.toml 的 [workspace.package] version 改为 0.1.8（不要带 -beta），验证后合并到 main
+# 2. 在 main 上打与 Cargo.toml 一致的版本标签并推送，触发 Release 工作流（示例版本号，请替换为实际版本）
+git tag v0.1.8
+git push origin v0.1.8
+
+# 开发 beta 版：Cargo.toml 保持正式版本号 0.1.8，推送 dev 分支即可，CI 自动生成 0.1.8-beta.<运行序号>
+git push origin dev
+```
 
 ## 应用内更新
 
-- **检查**：应用启动时后台静默检查 GitHub 最新 Release（24 小时内最多自动检查一次，可在设置中关闭）；设置 → 通用 → 「检查更新」可忽略缓存随时手动检查。发现新版本时顶栏显示更新徽标并弹出 Toast，点击徽标打开更新对话框。
+- **检查**：应用启动时后台静默检查更新（24 小时内最多自动检查一次，可在设置中关闭）；设置 → 通用 → 「检查更新」可忽略缓存随时手动检查。发现新版本时顶栏显示更新徽标并弹出 Toast，点击徽标打开更新对话框。
+- **更新渠道隔离**：正式版只检查正式 Release，忽略所有预发布版本；beta 版只检查 `-beta.*` 预发布 Release，不会提示升级到正式版，也不接受其他预发布类型。两个渠道的版本、缓存与应用内更新互不交叉，正式版永远不会收到 beta 更新，beta 版也不会收到正式版更新。
 - **Windows**：下载安装包并强制校验 `SHA256SUMS.txt` 中的 SHA-256；校验通过后由用户确认「安装并退出」，应用正常关闭再以分离进程启动 NSIS 安装器。若在 UAC 取消，应用已退出，下次启动版本保持不变。
 - **macOS / Linux**：只做检查、下载与校验，随后打开安装包/所在目录（macOS dmg 拖入 Applications；Linux 用 deb 安装或手动替换 AppImage），由用户手动完成安装，不承诺一键自动替换。
 - 校验文件缺失或校验不匹配时拒绝启动安装程序；当前安装包未签名，安装器可能触发系统安全提示。

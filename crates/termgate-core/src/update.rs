@@ -13,6 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/X-JS/TermGate/releases/latest";
+pub const GITHUB_RELEASES_LIST_URL: &str =
+    "https://api.github.com/repos/X-JS/TermGate/releases?per_page=100";
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -93,6 +95,10 @@ struct ReleaseJson {
     published_at: Option<String>,
     #[serde(default)]
     assets: Vec<AssetJson>,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
 }
 
 #[derive(Deserialize)]
@@ -139,14 +145,79 @@ fn tag_version(tag: &str) -> &str {
     tag.trim().strip_prefix('v').unwrap_or(tag.trim())
 }
 
-/// Whether `candidate` is a stable semver version newer than `current`.
+/// Update channel derived from the current version: stable releases never see
+/// prereleases/betas, and beta builds only ever see prereleases/betas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateChannel {
+    Stable,
+    Beta,
+}
+
+fn channel_of_version(version: &semver::Version) -> UpdateChannel {
+    if version.pre.is_empty() {
+        UpdateChannel::Stable
+    } else {
+        UpdateChannel::Beta
+    }
+}
+
+/// A candidate is eligible for a channel only if it belongs to that channel:
+/// stable requires no prerelease suffix, beta requires a `beta.*` prerelease.
+fn version_matches_channel(version: &semver::Version, channel: UpdateChannel) -> bool {
+    match channel {
+        UpdateChannel::Stable => version.pre.is_empty(),
+        UpdateChannel::Beta => version.pre.as_str().split('.').next() == Some("beta"),
+    }
+}
+
+pub fn channel_for_version(version: &str) -> Option<UpdateChannel> {
+    semver::Version::parse(tag_version(version))
+        .ok()
+        .map(|version| channel_of_version(&version))
+}
+
+/// Whether `candidate` is a newer semver version on the same update channel
+/// as `current`. Cross-channel upgrades (stable <-> beta) are never allowed.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     match (
         semver::Version::parse(tag_version(candidate)),
         semver::Version::parse(tag_version(current)),
     ) {
-        (Ok(candidate), Ok(current)) => candidate.pre.is_empty() && candidate > current,
+        (Ok(candidate), Ok(current)) => {
+            version_matches_channel(&candidate, channel_of_version(&current)) && candidate > current
+        }
         _ => false,
+    }
+}
+
+fn release_into_update(
+    release: ReleaseJson,
+    version: semver::Version,
+    os: &str,
+    arch: &str,
+) -> UpdateRelease {
+    let assets: Vec<UpdateAsset> = release
+        .assets
+        .into_iter()
+        .map(|asset| UpdateAsset {
+            name: asset.name,
+            url: asset.browser_download_url,
+            size: asset.size,
+        })
+        .collect();
+    let checksums_url = assets
+        .iter()
+        .find(|asset| asset.name.eq_ignore_ascii_case(CHECKSUMS_ASSET_NAME))
+        .map(|asset| asset.url.clone());
+    let asset = select_asset(os, arch, &assets);
+    UpdateRelease {
+        version: version.to_string(),
+        tag: release.tag_name,
+        html_url: release.html_url.unwrap_or_default(),
+        notes: release.body.unwrap_or_default(),
+        published_at: release.published_at,
+        asset,
+        checksums_url,
     }
 }
 
@@ -164,41 +235,63 @@ pub fn parse_release(
         .map_err(|error| UpdateError::Version(error.to_string()))?;
     let latest = semver::Version::parse(tag_version(&release.tag_name))
         .map_err(|error| UpdateError::Version(error.to_string()))?;
-    if !latest.pre.is_empty() {
+    if !version_matches_channel(&latest, channel_of_version(&current)) || latest <= current {
         return Ok(UpdateCheckOutcome::UpToDate {
             current: current.to_string(),
             latest: latest.to_string(),
         });
     }
-    if latest <= current {
+    Ok(UpdateCheckOutcome::Available(release_into_update(
+        release, latest, os, arch,
+    )))
+}
+
+/// Parse the GitHub releases-list payload for a beta build: only published,
+/// prerelease entries whose version is a prerelease newer than `current_version`
+/// are considered; stable releases are ignored.
+pub fn parse_beta_release_list(
+    json: &str,
+    current_version: &str,
+    os: &str,
+    arch: &str,
+) -> Result<UpdateCheckOutcome, UpdateError> {
+    let releases: Vec<ReleaseJson> =
+        serde_json::from_str(json).map_err(|error| UpdateError::Parse(error.to_string()))?;
+    let current = semver::Version::parse(current_version)
+        .map_err(|error| UpdateError::Version(error.to_string()))?;
+    if channel_of_version(&current) != UpdateChannel::Beta {
         return Ok(UpdateCheckOutcome::UpToDate {
             current: current.to_string(),
-            latest: latest.to_string(),
+            latest: current.to_string(),
         });
     }
-    let assets: Vec<UpdateAsset> = release
-        .assets
-        .into_iter()
-        .map(|asset| UpdateAsset {
-            name: asset.name,
-            url: asset.browser_download_url,
-            size: asset.size,
-        })
-        .collect();
-    let checksums_url = assets
-        .iter()
-        .find(|asset| asset.name.eq_ignore_ascii_case(CHECKSUMS_ASSET_NAME))
-        .map(|asset| asset.url.clone());
-    let asset = select_asset(os, arch, &assets);
-    Ok(UpdateCheckOutcome::Available(UpdateRelease {
-        version: latest.to_string(),
-        tag: release.tag_name,
-        html_url: release.html_url.unwrap_or_default(),
-        notes: release.body.unwrap_or_default(),
-        published_at: release.published_at,
-        asset,
-        checksums_url,
-    }))
+    let mut best: Option<(semver::Version, ReleaseJson)> = None;
+    for release in releases {
+        if release.draft || !release.prerelease {
+            continue;
+        }
+        let Ok(version) = semver::Version::parse(tag_version(&release.tag_name)) else {
+            continue;
+        };
+        if !version_matches_channel(&version, UpdateChannel::Beta) || version <= current {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_version, _)| version > *best_version)
+        {
+            best = Some((version, release));
+        }
+    }
+    match best {
+        Some((version, release)) => Ok(UpdateCheckOutcome::Available(release_into_update(
+            release, version, os, arch,
+        ))),
+        None => Ok(UpdateCheckOutcome::UpToDate {
+            current: current.to_string(),
+            latest: current.to_string(),
+        }),
+    }
 }
 
 fn arch_tokens(os: &str, arch: &str) -> &'static [&'static str] {
@@ -386,6 +479,7 @@ async fn http_response_error(response: reqwest::Response) -> UpdateError {
 }
 
 const GITHUB_LATEST_PAGE_URL: &str = "https://github.com/X-JS/TermGate/releases/latest";
+const GITHUB_RELEASES_ATOM_URL: &str = "https://github.com/X-JS/TermGate/releases.atom";
 const GITHUB_RELEASES_DOWNLOAD_PREFIX: &str = "/X-JS/TermGate/releases/download/";
 
 fn tag_from_release_url(url: &reqwest::Url) -> Option<String> {
@@ -545,7 +639,7 @@ async fn check_latest_via_web(
         .map_err(|error| UpdateError::Version(error.to_string()))?;
     let latest = semver::Version::parse(tag_version(&tag))
         .map_err(|error| UpdateError::Version(error.to_string()))?;
-    if !latest.pre.is_empty() || latest <= current {
+    if !version_matches_channel(&latest, channel_of_version(&current)) || latest <= current {
         return Ok(UpdateCheckOutcome::UpToDate {
             current: current.to_string(),
             latest: latest.to_string(),
@@ -580,7 +674,145 @@ async fn check_latest_via_web(
     }))
 }
 
-pub async fn check_latest(current_version: &str) -> Result<UpdateCheckOutcome, UpdateError> {
+async fn fetch_expanded_assets(
+    client: &reqwest::Client,
+    tag: &str,
+) -> Result<(Option<UpdateAsset>, Option<String>), UpdateError> {
+    let assets_url = format!("https://github.com/X-JS/TermGate/releases/expanded_assets/{tag}");
+    let assets_response = client
+        .get(&assets_url)
+        .header("Accept", "text/html")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await?;
+    if !assets_response.status().is_success() {
+        return Err(http_response_error(assets_response).await);
+    }
+    let html = assets_response.text().await?;
+    let assets = parse_expanded_assets(&html);
+    let checksums_url = assets
+        .iter()
+        .find(|asset| asset.name.eq_ignore_ascii_case(CHECKSUMS_ASSET_NAME))
+        .map(|asset| asset.url.clone());
+    let asset = select_asset(std::env::consts::OS, std::env::consts::ARCH, &assets);
+    Ok((asset, checksums_url))
+}
+
+fn xml_tag_content<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let start = text.find(&open)?;
+    let after_open = &text[start + open.len()..];
+    let gt = after_open.find('>')?;
+    let content_start = start + open.len() + gt + 1;
+    let close = format!("</{tag}>");
+    let end = text[content_start..].find(&close)?;
+    Some(&text[content_start..content_start + end])
+}
+
+/// Parse GitHub's releases Atom feed into `(tag, notes)` pairs.
+fn parse_atom_release_entries(xml: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<entry>") {
+        let after = &rest[start + "<entry>".len()..];
+        let Some(end) = after.find("</entry>") else {
+            break;
+        };
+        let entry = &after[..end];
+        if let Some(title) = xml_tag_content(entry, "title") {
+            let tag = title.trim().to_owned();
+            if !tag.is_empty() {
+                let content_html = xml_tag_content(entry, "content").unwrap_or("");
+                let notes = html_fragment_to_text(&decode_html_entities(content_html));
+                entries.push((tag, notes));
+            }
+        }
+        rest = &after[end + "</entry>".len()..];
+    }
+    entries
+}
+
+async fn check_beta_via_atom(
+    client: &reqwest::Client,
+    current_version: &str,
+) -> Result<UpdateCheckOutcome, UpdateError> {
+    let current = semver::Version::parse(current_version)
+        .map_err(|error| UpdateError::Version(error.to_string()))?;
+    if channel_of_version(&current) != UpdateChannel::Beta {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            current: current.to_string(),
+            latest: current.to_string(),
+        });
+    }
+    let response = client
+        .get(GITHUB_RELEASES_ATOM_URL)
+        .header("Accept", "application/atom+xml")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(http_response_error(response).await);
+    }
+    let xml = response.text().await?;
+    let mut best: Option<(semver::Version, String, String)> = None;
+    for (tag, notes) in parse_atom_release_entries(&xml) {
+        let Ok(version) = semver::Version::parse(tag_version(&tag)) else {
+            continue;
+        };
+        if !version_matches_channel(&version, UpdateChannel::Beta) || version <= current {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_version, _, _)| version > *best_version)
+        {
+            best = Some((version, tag, notes));
+        }
+    }
+    let Some((version, tag, notes)) = best else {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            current: current.to_string(),
+            latest: current.to_string(),
+        });
+    };
+    let (asset, checksums_url) = fetch_expanded_assets(client, &tag).await?;
+    Ok(UpdateCheckOutcome::Available(UpdateRelease {
+        version: version.to_string(),
+        tag: tag.clone(),
+        html_url: format!("https://github.com/X-JS/TermGate/releases/tag/{tag}"),
+        notes,
+        published_at: None,
+        asset,
+        checksums_url,
+    }))
+}
+
+async fn check_latest_beta(current_version: &str) -> Result<UpdateCheckOutcome, UpdateError> {
+    let client = http_client()?;
+    let response = client
+        .get(GITHUB_RELEASES_LIST_URL)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await?;
+    let status = response.status();
+    if status.as_u16() == 403 || status.as_u16() == 429 {
+        return check_beta_via_atom(&client, current_version).await;
+    }
+    if !status.is_success() {
+        return Err(http_response_error(response).await);
+    }
+    let text = response.text().await?;
+    parse_beta_release_list(
+        &text,
+        current_version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+async fn check_latest_stable(current_version: &str) -> Result<UpdateCheckOutcome, UpdateError> {
     let client = http_client()?;
     let response = client
         .get(GITHUB_LATEST_RELEASE_URL)
@@ -603,6 +835,13 @@ pub async fn check_latest(current_version: &str) -> Result<UpdateCheckOutcome, U
         std::env::consts::OS,
         std::env::consts::ARCH,
     )
+}
+
+pub async fn check_latest(current_version: &str) -> Result<UpdateCheckOutcome, UpdateError> {
+    match channel_for_version(current_version) {
+        Some(UpdateChannel::Beta) => check_latest_beta(current_version).await,
+        _ => check_latest_stable(current_version).await,
+    }
 }
 
 fn safe_file_name(name: &str) -> Result<String, UpdateError> {
@@ -863,6 +1102,111 @@ mod tests {
             checksum_for("not-a-hash  file.exe\n", "file.exe"),
             Err(UpdateError::MissingChecksum(_))
         ));
+    }
+
+    #[test]
+    fn keeps_stable_and_beta_update_channels_isolated() {
+        assert_eq!(channel_for_version("0.1.7"), Some(UpdateChannel::Stable));
+        assert_eq!(
+            channel_for_version("0.1.8-beta.42"),
+            Some(UpdateChannel::Beta)
+        );
+        assert!(is_newer("0.2.0", "0.1.7"));
+        assert!(is_newer("0.2.0-beta.2", "0.2.0-beta.1"));
+        assert!(!is_newer("0.2.0", "0.2.0-beta.1"));
+        assert!(!is_newer("0.2.0-beta.1", "0.2.0"));
+        assert!(!is_newer("0.2.0-rc.1", "0.2.0-beta.1"));
+
+        let stable_json = r#"{
+            "tag_name": "v0.2.0",
+            "prerelease": false,
+            "assets": [
+                {"name": "termgate_0.2.0_x64-setup.exe", "browser_download_url": "https://example.test/a.exe", "size": 10}
+            ]
+        }"#;
+        let outcome = parse_release(stable_json, "0.2.0-beta.1", "windows", "x86_64").unwrap();
+        assert!(matches!(outcome, UpdateCheckOutcome::UpToDate { .. }));
+
+        let beta_json = r#"{
+            "tag_name": "v0.2.0-beta.5",
+            "prerelease": true,
+            "assets": []
+        }"#;
+        let outcome = parse_release(beta_json, "0.1.7", "windows", "x86_64").unwrap();
+        assert!(matches!(outcome, UpdateCheckOutcome::UpToDate { .. }));
+
+        let beta_list = r#"[
+            {
+                "tag_name": "v0.3.0",
+                "prerelease": false,
+                "assets": []
+            },
+            {
+                "tag_name": "v0.2.0-beta.3",
+                "prerelease": true,
+                "assets": []
+            },
+            {
+                "tag_name": "v0.2.0-beta.5",
+                "prerelease": true,
+                "assets": [
+                    {"name": "termgate_0.2.0-beta.5_x64-setup.exe", "browser_download_url": "https://example.test/b5.exe", "size": 10}
+                ]
+            },
+            {
+                "tag_name": "v0.2.0-beta.9",
+                "prerelease": false,
+                "assets": []
+            },
+            {
+                "tag_name": "v0.2.0-rc.1",
+                "prerelease": true,
+                "assets": []
+            }
+        ]"#;
+        let outcome =
+            parse_beta_release_list(beta_list, "0.2.0-beta.4", "windows", "x86_64").unwrap();
+        let UpdateCheckOutcome::Available(release) = outcome else {
+            panic!("expected beta update");
+        };
+        assert_eq!(release.version, "0.2.0-beta.5");
+        assert_eq!(
+            release.asset.as_ref().map(|asset| asset.url.as_str()),
+            Some("https://example.test/b5.exe")
+        );
+
+        let outcome =
+            parse_beta_release_list(beta_list, "0.2.0-beta.5", "windows", "x86_64").unwrap();
+        assert!(matches!(outcome, UpdateCheckOutcome::UpToDate { .. }));
+
+        let outcome = parse_beta_release_list(beta_list, "0.1.7", "windows", "x86_64").unwrap();
+        let UpdateCheckOutcome::UpToDate { current, latest } = outcome else {
+            panic!("stable builds must not see beta releases");
+        };
+        assert_eq!(current, "0.1.7");
+        assert_eq!(latest, "0.1.7");
+    }
+
+    #[test]
+    fn parses_atom_release_entries() {
+        let xml = r#"
+            <feed>
+              <entry>
+                <title>v0.2.0-beta.5</title>
+                <content type="html">&lt;p&gt;Beta notes&lt;/p&gt;</content>
+              </entry>
+              <entry>
+                <title>v0.2.0</title>
+                <content type="html">&lt;p&gt;Stable notes&lt;/p&gt;</content>
+              </entry>
+            </feed>
+        "#;
+        let entries = parse_atom_release_entries(xml);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "v0.2.0-beta.5");
+        assert_eq!(entries[0].1, "Beta notes");
+        assert_eq!(entries[1].0, "v0.2.0");
+        assert_eq!(entries[1].1, "Stable notes");
     }
 
     #[test]

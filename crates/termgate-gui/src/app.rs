@@ -139,7 +139,12 @@ impl TermGateApp {
             egui_time_base,
         };
         if let Some(release) = app.state.cached_update_release.clone() {
-            app.update = UpdateUiState::Available(release);
+            if termgate_core::update::is_newer(&release.version, env!("CARGO_PKG_VERSION")) {
+                app.update = UpdateUiState::Available(release);
+            } else {
+                app.state.cached_update_release = None;
+                let _ = app.state.save();
+            }
         }
         let now = chrono::Utc::now().timestamp();
         if app.state.settings.check_updates

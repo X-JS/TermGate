@@ -44,7 +44,7 @@ The primary target platform is Windows. The UI loads Microsoft YaHei (CJK) and C
 
 ## Packaging
 
-The project is configured with `cargo-packager` and GitHub Actions (`.github/workflows/release.yml`).
+The project is configured with `cargo-packager` and GitHub Actions: `.github/workflows/release.yml` for stable releases and `.github/workflows/dev.yml` for dev beta builds.
 
 Build locally on the target OS:
 
@@ -61,11 +61,28 @@ cargo packager --release --formats dmg
 cargo packager --release --formats deb,appimage
 ```
 
-Pushing a `v*` tag triggers the workflow to build installers for all three platforms, generate `SHA256SUMS.txt`, and create a GitHub Release. The workflow can also be started manually via `workflow_dispatch`. Windows/macOS code signing is not configured yet; Windows may trigger a SmartScreen prompt and macOS users may need to allow the unsigned app in System Settings on first launch. Confirm the download comes from the GitHub Release before continuing.
+GitHub Actions release flows:
+
+- **Stable release (`Release`, `.github/workflows/release.yml`)**: triggered by pushing a `v*` tag, or manually via `workflow_dispatch` in GitHub Actions. The workflow builds installers for Windows (nsis), macOS (dmg) and Linux (deb + AppImage), generates `SHA256SUMS.txt`, and creates a GitHub Release. Windows/macOS code signing is not configured yet; Windows may trigger a SmartScreen prompt and macOS users may need to allow the unsigned app in System Settings on first launch. Confirm the download comes from the GitHub Release before continuing.
+- **Dev beta (`Dev Beta`, `.github/workflows/dev.yml`)**: triggered by pushing to the `dev` branch or manually via `workflow_dispatch`. During the build the version in `Cargo.toml` is automatically set to `<current version>-beta.<run number>` (for example `0.1.8-beta.42`). It builds the same three-platform packages, uploads them as Actions Artifacts (named like `termgate-0.1.8-beta.42-windows`, kept for 14 days), and also publishes a GitHub Pre-release (tag like `v0.1.8-beta.42`, including `SHA256SUMS.txt`). Pre-releases never overwrite stable builds or appear in the stable update check; the `Release` workflow ignores beta tags containing `-`; a newer build on the same branch cancels an in-progress older run.
+
+Manual trigger commands:
+
+```sh
+# Stable release:
+# 1. On the dev branch, bump [workspace.package] version in Cargo.toml to 0.1.8 (without -beta), verify and merge into main
+# 2. On main, create and push a tag matching Cargo.toml to trigger the Release workflow (example version — replace with the actual version)
+git tag v0.1.8
+git push origin v0.1.8
+
+# Dev beta: keep the stable version 0.1.8 in Cargo.toml and push the dev branch; CI generates 0.1.8-beta.<run number> automatically
+git push origin dev
+```
 
 ## In-app updates
 
-- **Check**: a silent background check against the latest GitHub Release runs at startup (at most once per 24 hours, can be disabled in Settings); Settings → General → "Check for updates" ignores the cache and checks on demand. When a newer version is available, a badge appears in the top bar and a toast is shown; clicking the badge opens the update dialog.
+- **Check**: silent in-app update checks run at startup (at most once per 24 hours, can be disabled in Settings); Settings → General → "Check for updates" ignores the cache and checks on demand. When a newer version is available, a badge appears in the top bar and a toast is shown; clicking the badge opens the update dialog.
+- **Update channel isolation**: stable builds only check stable Releases and ignore all prereleases; beta builds only check `-beta.*` prerelease Releases and never offer stable upgrades or other prerelease types. Versions, cached update info and in-app updates never cross channels: stable builds never receive beta updates, and beta builds never receive stable updates.
 - **Windows**: downloads the installer and requires SHA-256 verification against `SHA256SUMS.txt`; after confirmation the app exits normally and then launches the NSIS installer as a detached process. Cancelling UAC leaves the app closed and the version unchanged on the next launch.
 - **macOS / Linux**: checks, downloads and verifies, then opens the installer or its folder for manual installation (drag the dmg to Applications; install the deb or replace the AppImage manually). One-click in-place replacement is not promised.
 - A missing checksum file or a mismatch refuses to launch the installer. Installers are unsigned and may trigger OS security warnings.
