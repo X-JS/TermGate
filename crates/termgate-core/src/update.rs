@@ -424,6 +424,107 @@ fn parse_expanded_assets(html: &str) -> Vec<UpdateAsset> {
     assets
 }
 
+fn decode_html_entities(text: &str) -> String {
+    text.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#x2F;", "/")
+        .replace("&amp;", "&")
+}
+
+fn html_fragment_to_text(fragment: &str) -> String {
+    let mut out = String::new();
+    let mut pos = 0usize;
+    while pos < fragment.len() {
+        if fragment.as_bytes()[pos] == b'<' {
+            let Some(gt) = fragment[pos..].find('>') else {
+                break;
+            };
+            let tag = fragment[pos + 1..pos + gt].trim();
+            let closing = tag.starts_with('/');
+            let name = tag
+                .trim_start_matches('/')
+                .split(|ch: char| ch.is_whitespace() || ch == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_block = matches!(
+                name.as_str(),
+                "p" | "div" | "br" | "li" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                    | "pre" | "blockquote" | "tr"
+            );
+            if is_block {
+                if !closing && name == "li" {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("- ");
+                } else if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            pos += gt + 1;
+            continue;
+        }
+        let Some(ch) = fragment[pos..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    let decoded = decode_html_entities(&out);
+    decoded
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+/// Extract the rendered release notes from a GitHub release HTML page.
+fn parse_release_notes_html(html: &str) -> String {
+    const MARKER: &str = "data-test-selector=\"body-content\"";
+    let Some(marker_pos) = html.find(MARKER) else {
+        return String::new();
+    };
+    let Some(open_end) = html[marker_pos..].find('>') else {
+        return String::new();
+    };
+    let rest = &html[marker_pos + open_end + 1..];
+    let mut depth = 1usize;
+    let mut pos = 0usize;
+    while pos < rest.len() {
+        let Some(lt) = rest[pos..].find('<') else {
+            break;
+        };
+        let abs = pos + lt;
+        let Some(gt) = rest[abs..].find('>') else {
+            break;
+        };
+        let tag = rest[abs + 1..abs + gt].trim();
+        let lower = tag.to_ascii_lowercase();
+        if lower.starts_with("/div") {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return html_fragment_to_text(&rest[..abs]);
+            }
+        } else if lower == "div"
+            || lower.starts_with("div ")
+            || lower.starts_with("div\t")
+            || lower.starts_with("div\n")
+        {
+            depth += 1;
+        }
+        pos = abs + gt + 1;
+    }
+    String::new()
+}
+
 async fn check_latest_via_web(
     client: &reqwest::Client,
     current_version: &str,
@@ -439,6 +540,7 @@ async fn check_latest_via_web(
     }
     let tag = tag_from_release_url(response.url())
         .ok_or_else(|| UpdateError::Parse("无法从 GitHub 发布页解析版本标签".to_owned()))?;
+    let page_html = response.text().await?;
     let current = semver::Version::parse(current_version)
         .map_err(|error| UpdateError::Version(error.to_string()))?;
     let latest = semver::Version::parse(tag_version(&tag))
@@ -471,7 +573,7 @@ async fn check_latest_via_web(
         version: latest.to_string(),
         tag: tag.clone(),
         html_url: format!("https://github.com/X-JS/TermGate/releases/tag/{tag}"),
-        notes: String::new(),
+        notes: parse_release_notes_html(&page_html),
         published_at: None,
         asset,
         checksums_url,
@@ -761,6 +863,26 @@ mod tests {
             checksum_for("not-a-hash  file.exe\n", "file.exe"),
             Err(UpdateError::MissingChecksum(_))
         ));
+    }
+
+    #[test]
+    fn extracts_release_notes_from_release_page_html() {
+        let html = r#"
+            <div class="markdown-body">
+                <div data-pjax="true" data-test-selector="body-content" data-view-component="true" class="markdown-body tmp-my-3">
+                    <p>Fixed &amp; improved scrolling.</p>
+                    <ul>
+                        <li>First <code>item</code></li>
+                        <li>Second item</li>
+                    </ul>
+                </div>
+            </div>
+        "#;
+        assert_eq!(
+            parse_release_notes_html(html),
+            "Fixed & improved scrolling.\n- First item\n- Second item"
+        );
+        assert_eq!(parse_release_notes_html("<div>no notes</div>"), "");
     }
 
     #[test]

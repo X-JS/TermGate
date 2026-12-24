@@ -71,18 +71,18 @@ impl Default for UiSettings {
 #[derive(Clone, Debug)]
 pub struct TunnelDraft {
     pub name: String,
-    pub local_port: u16,
+    pub local_port: String,
     pub remote_host: String,
-    pub remote_port: u16,
+    pub remote_port: String,
 }
 
 impl Default for TunnelDraft {
     fn default() -> Self {
         Self {
             name: String::new(),
-            local_port: 13306,
-            remote_host: "127.0.0.1".into(),
-            remote_port: 3306,
+            local_port: String::new(),
+            remote_host: String::new(),
+            remote_port: String::new(),
         }
     }
 }
@@ -759,9 +759,9 @@ impl AppState {
         self.tunnel_edit = Some(tunnel.id);
         self.tunnel_draft = TunnelDraft {
             name: tunnel.name.clone(),
-            local_port: tunnel.local_port,
+            local_port: tunnel.local_port.to_string(),
             remote_host: tunnel.remote_host.clone(),
-            remote_port: tunnel.remote_port,
+            remote_port: tunnel.remote_port.to_string(),
         };
     }
 

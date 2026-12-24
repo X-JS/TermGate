@@ -1321,7 +1321,11 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
                             .size(scaled(13.0))
                             .color(ui_muted()),
                     );
-                    ui.add(egui::DragValue::new(&mut draft.local_port).range(1..=65535));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.local_port)
+                            .hint_text(lang.text("例如 13306", "e.g. 13306"))
+                            .desired_width(scaled(210.0)),
+                    );
                     ui.end_row();
                     ui.label(
                         RichText::new(lang.text("远端地址", "Remote host"))
@@ -1330,11 +1334,8 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.remote_host)
-                            .hint_text(lang.text(
-                                "默认 127.0.0.1（服务器自身）",
-                                "Default 127.0.0.1 (the server itself)",
-                            ))
-                            .desired_width(scaled(240.0)),
+                            .hint_text(lang.text("例如 127.0.0.1", "e.g. 127.0.0.1"))
+                            .desired_width(scaled(210.0)),
                     );
                     ui.end_row();
                     ui.label(
@@ -1342,9 +1343,38 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
                             .size(scaled(13.0))
                             .color(ui_muted()),
                     );
-                    ui.add(egui::DragValue::new(&mut draft.remote_port).range(1..=65535));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.remote_port)
+                            .hint_text(lang.text("例如 3306", "e.g. 3306"))
+                            .desired_width(scaled(210.0)),
+                    );
                     ui.end_row();
                 });
+            ui.label(
+                RichText::new(lang.text(
+                    "远端地址留空时，默认连接服务器自身 127.0.0.1",
+                    "Leave remote host blank to use the server itself (127.0.0.1)",
+                ))
+                .size(scaled(9.5))
+                .color(ui_faint()),
+            );
+            let draft = &state.tunnel_draft;
+            let local_port = parse_tunnel_port(&draft.local_port);
+            let remote_port = parse_tunnel_port(&draft.remote_port);
+            let ports_valid = local_port.is_some() && remote_port.is_some();
+            let invalid_port_input = (!draft.local_port.trim().is_empty()
+                && local_port.is_none())
+                || (!draft.remote_port.trim().is_empty() && remote_port.is_none());
+            if invalid_port_input {
+                ui.label(
+                    RichText::new(lang.text(
+                        "端口需为 1-65535 的数字",
+                        "Port must be a number between 1 and 65535",
+                    ))
+                    .size(scaled(10.0))
+                    .color(ui_red()),
+                );
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1355,7 +1385,7 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
                     };
                     if ui
                         .add_enabled(
-                            !editing_running,
+                            !editing_running && ports_valid,
                             egui::Button::new(
                                 RichText::new(submit).size(scaled(11.5)).color(ui_text()),
                             )
@@ -1382,8 +1412,12 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
         });
 
     if save && !editing_running {
-        if state.hosts.iter().any(|host| host.id == host_id) {
-            let draft = state.tunnel_draft.clone();
+        let draft = state.tunnel_draft.clone();
+        let local_port = parse_tunnel_port(&draft.local_port);
+        let remote_port = parse_tunnel_port(&draft.remote_port);
+        if let (Some(local_port), Some(remote_port)) = (local_port, remote_port)
+            && state.hosts.iter().any(|host| host.id == host_id)
+        {
             let remote_host = if draft.remote_host.trim().is_empty() {
                 "127.0.0.1".to_owned()
             } else {
@@ -1405,9 +1439,9 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
                     .find(|tunnel| tunnel.id == tunnel_id)
                 {
                     tunnel.name = draft.name.trim().to_owned();
-                    tunnel.local_port = draft.local_port;
+                    tunnel.local_port = local_port;
                     tunnel.remote_host = remote_host.clone();
-                    tunnel.remote_port = draft.remote_port;
+                    tunnel.remote_port = remote_port;
                     log_label = Some(display(
                         &tunnel.name,
                         tunnel.local_port,
@@ -1424,19 +1458,14 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
                     .unwrap_or(0)
                     + 1;
                 let name = draft.name.trim().to_owned();
-                log_label = Some(display(
-                    &name,
-                    draft.local_port,
-                    &remote_host,
-                    draft.remote_port,
-                ));
+                log_label = Some(display(&name, local_port, &remote_host, remote_port));
                 state.tunnels.push(Tunnel {
                     id,
                     host_id,
                     name,
-                    local_port: draft.local_port,
+                    local_port,
                     remote_host,
-                    remote_port: draft.remote_port,
+                    remote_port,
                     status: TunnelStatus::Stopped,
                 });
             }
@@ -1466,6 +1495,14 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
         state.tunnel_dialog = None;
         state.tunnel_edit = None;
     }
+}
+
+fn parse_tunnel_port(value: &str) -> Option<u16> {
+    value
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port >= 1)
 }
 
 fn tunnel_row(

@@ -793,11 +793,23 @@ async fn dispatch(
             }
             Command::UpdateCheck { request_id } => {
                 let sink = sink.clone();
+                let cancels = update_cancels.clone();
+                let token = CancellationToken::new();
+                cancels.lock().await.insert(request_id, token.clone());
                 tokio::spawn(async move {
-                    let result = update::check_latest(env!("CARGO_PKG_VERSION"))
-                        .await
-                        .map_err(|error| error.to_string());
-                    sink.send(Event::UpdateChecked { request_id, result });
+                    let result = tokio::select! {
+                        biased;
+                        _ = token.cancelled() => None,
+                        result = update::check_latest(env!("CARGO_PKG_VERSION")) => {
+                            Some(result.map_err(|error| error.to_string()))
+                        }
+                    };
+                    cancels.lock().await.remove(&request_id);
+                    if let Some(result) = result
+                        && !token.is_cancelled()
+                    {
+                        sink.send(Event::UpdateChecked { request_id, result });
+                    }
                 });
             }
             Command::UpdateDownload {

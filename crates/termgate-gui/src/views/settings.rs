@@ -7,6 +7,7 @@ use crate::theme::*;
 pub enum Action {
     None,
     Apply,
+    ApplyOnly,
     Cancel,
     CheckUpdates,
 }
@@ -19,6 +20,7 @@ pub fn show(
 ) -> Action {
     let mut is_open = *open;
     let mut apply = false;
+    let mut apply_only = false;
     let mut cancel = false;
     let mut check_updates = false;
     egui::Window::new(lang.text("设置", "Settings"))
@@ -294,11 +296,13 @@ pub fn show(
                     if ui
                         .add_sized(
                             [86.0, 30.0],
-                            egui::Button::new(RichText::new(lang.text("取消", "Cancel")).size(scaled(11.0))),
+                            egui::Button::new(
+                                RichText::new(lang.text("应用", "Apply")).size(scaled(11.0)),
+                            ),
                         )
                         .clicked()
                     {
-                        cancel = true;
+                        apply_only = true;
                     }
                     if ui
                         .add_sized(
@@ -313,6 +317,15 @@ pub fn show(
                     {
                         *settings = UiSettings::default();
                     }
+                    if ui
+                        .add_sized(
+                            [86.0, 30.0],
+                            egui::Button::new(RichText::new(lang.text("取消", "Cancel")).size(scaled(11.0))),
+                        )
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
                 });
             });
         });
@@ -321,6 +334,8 @@ pub fn show(
         Action::Apply
     } else if cancel || !is_open {
         Action::Cancel
+    } else if apply_only {
+        Action::ApplyOnly
     } else if check_updates {
         Action::CheckUpdates
     } else {
