@@ -648,7 +648,7 @@ impl TermGateApp {
         }
     }
 
-    fn group_manager_dialog(&mut self, ctx: &egui::Context) {
+    fn group_manager_dialog(&mut self, ctx: &egui::Context, allow_outside_close: bool) {
         if !self.group_manager.open {
             return;
         }
@@ -663,6 +663,7 @@ impl TermGateApp {
             &self.state.groups,
             &counts,
             lang,
+            allow_outside_close,
         );
         match action {
             Some(views::groups::Action::Add(name)) => {
@@ -2142,7 +2143,7 @@ impl TermGateApp {
                             transfers_button = transfers_button.fill(ui_accent_soft());
                         }
                         if ui
-                            .add_sized([scaled(84.0), scaled(30.0)], transfers_button)
+                            .add_sized([scaled(64.0), scaled(30.0)], transfers_button)
                             .on_hover_text(
                                 lang.text("查看上传与下载记录", "View upload and download history"),
                             )
@@ -2152,7 +2153,7 @@ impl TermGateApp {
                         }
                         if ui
                             .add_sized(
-                                [scaled(84.0), scaled(30.0)],
+                                [scaled(64.0), scaled(30.0)],
                                 egui::Button::new(
                                     RichText::new(lang.text("分组", "Groups"))
                                         .size(scaled(11.5)),
@@ -2755,7 +2756,12 @@ impl TermGateApp {
             .show(ui, |ui| views::panel::all_logs(ui, &mut self.state));
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context) {
+    fn dialogs(
+        &mut self,
+        ctx: &egui::Context,
+        settings_was_open: bool,
+        groups_was_open: bool,
+    ) {
         let lang = self.state.settings.language;
         let action = self
             .host_form
@@ -2822,7 +2828,7 @@ impl TermGateApp {
 
         self.delete_confirmation(ctx);
         self.close_tab_confirmation(ctx);
-        self.group_manager_dialog(ctx);
+        self.group_manager_dialog(ctx, groups_was_open);
 
         if self.settings_open {
             if self.settings_draft.is_none() {
@@ -2833,7 +2839,13 @@ impl TermGateApp {
                     .settings_draft
                     .as_mut()
                     .expect("settings draft initialized above");
-                views::settings::show(ctx, &mut self.settings_open, draft, lang)
+                views::settings::show(
+                    ctx,
+                    &mut self.settings_open,
+                    draft,
+                    lang,
+                    settings_was_open,
+                )
             };
             match action {
                 views::settings::Action::Apply => {
@@ -3576,6 +3588,8 @@ impl eframe::App for TermGateApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let transfer_list_was_open = self.state.transfer_list_open;
+        let settings_was_open = self.settings_open;
+        let groups_was_open = self.group_manager.open;
         let update_modal_active = self.update_check_modal_active();
 
         if !update_modal_active {
@@ -3594,7 +3608,7 @@ impl eframe::App for TermGateApp {
         self.right_panel(ui, &ctx);
         self.central(ui);
         self.transfer_sidebar(&ctx, transfer_list_was_open);
-        self.dialogs(&ctx);
+        self.dialogs(&ctx, settings_was_open, groups_was_open);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

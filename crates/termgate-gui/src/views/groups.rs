@@ -60,18 +60,20 @@ pub fn show(
     groups: &[String],
     counts: &HashMap<String, usize>,
     lang: Language,
+    allow_outside_close: bool,
 ) -> Option<Action> {
     let mut open = manager.open;
     let mut close = false;
     let mut action = None;
 
-    egui::Window::new(lang.text("分组管理", "Group management"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(scaled(440.0))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
+    let sidebar_close = crate::views::sidebar(
+        ctx,
+        "group-manager-sidebar",
+        lang.text("分组管理", "Group management"),
+        lang.text("关闭分组管理", "Close group management"),
+        440.0,
+        allow_outside_close,
+        |ui| {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(lang.text(
@@ -128,6 +130,10 @@ pub fn show(
             ui.separator();
             ui.add_space(4.0);
 
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(ui.available_height().max(scaled(120.0)))
+                .show(ui, |ui| {
             for (index, group) in groups.iter().enumerate() {
                 let count = counts.get(group).copied().unwrap_or(0);
                 let display = group_label(lang, group);
@@ -208,26 +214,30 @@ pub fn show(
                 });
                 ui.add_space(2.0);
             }
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_sized(
-                            [82.0, 28.0],
-                            egui::Button::new(
-                                RichText::new(lang.text("关闭", "Close")).size(scaled(11.0)),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        close = true;
-                    }
                 });
-            });
-        });
+        },
+        |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized(
+                                [82.0, 28.0],
+                                egui::Button::new(
+                                    RichText::new(lang.text("关闭", "Close")).size(scaled(11.0)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+        },
+    );
+    if sidebar_close {
+        close = true;
+    }
 
     if close {
         open = false;

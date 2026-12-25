@@ -17,21 +17,26 @@ pub fn show(
     open: &mut bool,
     settings: &mut UiSettings,
     lang: Language,
+    allow_outside_close: bool,
 ) -> Action {
     let mut is_open = *open;
     let mut apply = false;
     let mut apply_only = false;
     let mut cancel = false;
+    let mut restore_defaults = false;
     let mut check_updates = false;
-    egui::Window::new(lang.text("设置", "Settings"))
-        .open(&mut is_open)
-        .collapsible(false)
-        .resizable(true)
-        .default_width(scaled(520.0))
-        .min_width(scaled(520.0))
-        .max_width(scaled(520.0))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
+    let close = super::sidebar(
+        ctx,
+        "settings-sidebar",
+        lang.text("设置", "Settings"),
+        lang.text("关闭设置", "Close settings"),
+        520.0,
+        allow_outside_close,
+        |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(ui.available_height().max(scaled(120.0)))
+                .show(ui, |ui| {
             ui.add_space(2.0);
             egui::CollapsingHeader::new(RichText::new(lang.text("通用", "General")).size(scaled(12.0)).strong())
                 .default_open(true)
@@ -275,60 +280,67 @@ pub fn show(
                     .color(ui_faint()),
                 );
             });
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_sized(
-                            [86.0, 30.0],
-                            egui::Button::new(
-                                RichText::new(lang.text("完成", "Done")).size(scaled(12.0)).color(ui_text()),
-                            )
-                            .fill(ui_accent_soft()),
-                        )
-                        .clicked()
-                    {
-                        apply = true;
-                    }
-                    if ui
-                        .add_sized(
-                            [86.0, 30.0],
-                            egui::Button::new(
-                                RichText::new(lang.text("应用", "Apply")).size(scaled(11.0)),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        apply_only = true;
-                    }
-                    if ui
-                        .add_sized(
-                            [86.0, 30.0],
-                            egui::Button::new(RichText::new(lang.text(
-                                "恢复默认",
-                                "Restore defaults",
-                            ))
-                            .size(scaled(11.0))),
-                        )
-                        .clicked()
-                    {
-                        *settings = UiSettings::default();
-                    }
-                    if ui
-                        .add_sized(
-                            [86.0, 30.0],
-                            egui::Button::new(RichText::new(lang.text("取消", "Cancel")).size(scaled(11.0))),
-                        )
-                        .clicked()
-                    {
-                        cancel = true;
-                    }
                 });
-            });
-        });
+        },
+        |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized(
+                                [86.0, 30.0],
+                                egui::Button::new(
+                                    RichText::new(lang.text("完成", "Done")).size(scaled(12.0)).color(ui_text()),
+                                )
+                                .fill(ui_accent_soft()),
+                            )
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui
+                            .add_sized(
+                                [86.0, 30.0],
+                                egui::Button::new(
+                                    RichText::new(lang.text("应用", "Apply")).size(scaled(11.0)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            apply_only = true;
+                        }
+                        if ui
+                            .add_sized(
+                                [86.0, 30.0],
+                                egui::Button::new(RichText::new(lang.text(
+                                    "恢复默认",
+                                    "Restore defaults",
+                                ))
+                                .size(scaled(11.0))),
+                            )
+                            .clicked()
+                        {
+                            restore_defaults = true;
+                        }
+                        if ui
+                            .add_sized(
+                                [86.0, 30.0],
+                                egui::Button::new(RichText::new(lang.text("取消", "Cancel")).size(scaled(11.0))),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+                ui.separator();
+        },
+    );
+    if close {
+        is_open = false;
+    }
+    if restore_defaults {
+        *settings = UiSettings::default();
+    }
     *open = is_open;
     if apply {
         Action::Apply
