@@ -900,10 +900,14 @@ impl AppState {
     }
 
     /// Single-clicking a host loads its session panel without connecting.
+    /// When the host already has an open terminal tab, switch to it.
     pub fn select_host(&mut self, host_id: HostId) {
         if self.hosts.iter().any(|host| host.id == host_id) {
             self.selected_host = Some(host_id);
             self.right_open = true;
+            if let Some(tab) = self.tabs.iter().find(|tab| tab.host_id == host_id) {
+                self.active_tab = Some(tab.id);
+            }
         }
     }
 

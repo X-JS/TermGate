@@ -59,6 +59,17 @@ fn single_click_selects_panel_host_without_connecting() {
 }
 
 #[test]
+fn selecting_host_with_open_tab_switches_active_terminal() {
+    let mut state = AppState::demo();
+    assert_eq!(state.active_tab, Some(1));
+    state.select_host(2);
+    assert_eq!(state.active_tab, Some(2));
+    assert_eq!(state.panel_host().map(|host| host.id), Some(2));
+    state.select_host(1);
+    assert_eq!(state.active_tab, Some(1));
+}
+
+#[test]
 fn opening_hosts_and_switching_tabs_sync_panel_host() {
     let mut state = AppState::demo();
     state.select_host(3);
