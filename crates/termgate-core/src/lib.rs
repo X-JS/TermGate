@@ -1,6 +1,7 @@
 //! UI-independent domain types for TermGate.
 
 pub mod model;
+pub mod monitor;
 pub mod runtime;
 pub mod secret;
 pub mod sftp;

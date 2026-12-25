@@ -16,6 +16,7 @@ pub struct Action {
     pub delete: Option<u64>,
     pub edit_tunnel: Option<u64>,
     pub sftp: Option<SftpAction>,
+    pub retry_monitor: Option<HostId>,
 }
 
 pub enum SftpAction {
@@ -92,7 +93,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Action {
         RightTab::Sftp => sftp(ui, state, host.as_ref(), &mut action),
         RightTab::Tunnels => tunnels(ui, state, host.as_ref(), &mut action),
         RightTab::Logs => logs(ui, state),
-        RightTab::Info => info(ui, host.as_ref(), lang),
+        RightTab::Info => info(ui, host.as_ref(), state, &mut action),
     }
     action
 }
@@ -1362,8 +1363,7 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
             let local_port = parse_tunnel_port(&draft.local_port);
             let remote_port = parse_tunnel_port(&draft.remote_port);
             let ports_valid = local_port.is_some() && remote_port.is_some();
-            let invalid_port_input = (!draft.local_port.trim().is_empty()
-                && local_port.is_none())
+            let invalid_port_input = (!draft.local_port.trim().is_empty() && local_port.is_none())
                 || (!draft.remote_port.trim().is_empty() && remote_port.is_none());
             if invalid_port_input {
                 ui.label(
@@ -1498,11 +1498,7 @@ fn tunnel_dialog(ctx: &egui::Context, state: &mut AppState) {
 }
 
 fn parse_tunnel_port(value: &str) -> Option<u16> {
-    value
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port >= 1)
+    value.trim().parse::<u16>().ok().filter(|port| *port >= 1)
 }
 
 fn tunnel_row(
@@ -1732,7 +1728,8 @@ fn log_layout_job(entry: &LogEntry) -> egui::text::LayoutJob {
     job
 }
 
-fn info(ui: &mut egui::Ui, host: Option<&Host>, lang: Language) {
+fn info(ui: &mut egui::Ui, host: Option<&Host>, state: &AppState, action: &mut Action) {
+    let lang = state.settings.language;
     let Some(host) = host else {
         empty(
             ui,
@@ -1775,7 +1772,214 @@ fn info(ui: &mut egui::Ui, host: Option<&Host>, lang: Language) {
                 );
                 ui.end_row();
             });
+        ui.add_space(10.0);
+        monitor_section(ui, host, state, action);
     });
+}
+
+fn monitor_section(ui: &mut egui::Ui, host: &Host, state: &AppState, action: &mut Action) {
+    let lang = state.settings.language;
+    let entry = state.monitor.get(&host.id);
+    let sample = entry.and_then(|entry| entry.sample.as_ref());
+
+    ui.separator();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(lang.text("资源监控", "Resource monitor"))
+                .size(scaled(10.0))
+                .color(ui_faint()),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(if lang.is_zh() {
+                    format!("每 {} 秒刷新", state.settings.monitor_interval)
+                } else {
+                    format!("Refreshes every {}s", state.settings.monitor_interval)
+                })
+                .size(scaled(9.5))
+                .color(ui_faint()),
+            );
+        });
+    });
+    ui.add_space(4.0);
+
+    if let Some(error) = entry.and_then(|entry| entry.error.as_ref()) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(error).size(scaled(10.0)).color(ui_red()));
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(lang.text("重试", "Retry")).size(scaled(10.0)))
+                        .frame(false),
+                )
+                .on_hover_text(lang.text("立即重新采集", "Sample again now"))
+                .clicked()
+            {
+                action.retry_monitor = Some(host.id);
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    let cpu = sample.and_then(|sample| sample.cpu_percent).unwrap_or(0.0);
+    let mem_used = sample.map(|sample| sample.mem_used).unwrap_or(0);
+    let mem_total = sample.map(|sample| sample.mem_total).unwrap_or(0);
+    let swap_used = sample.map(|sample| sample.swap_used).unwrap_or(0);
+    let swap_total = sample.map(|sample| sample.swap_total).unwrap_or(0);
+    let (disk_used, disk_total) = sample
+        .and_then(|sample| {
+            sample
+                .disks
+                .iter()
+                .find(|disk| disk.mount == "/")
+                .or_else(|| sample.disks.iter().max_by_key(|disk| disk.total))
+        })
+        .map(|disk| (disk.used, disk.total))
+        .unwrap_or((0, 0));
+
+    let gap = ui.spacing().item_spacing.x;
+    let cell_width = ((ui.available_width() - gap) / 2.0).max(scaled(110.0));
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        gauge_cell(
+            ui,
+            cell_width,
+            cpu / 100.0,
+            ui_yellow(),
+            &format!("{cpu:.0}%"),
+            "CPU",
+            "100%",
+        );
+        gauge_cell(
+            ui,
+            cell_width,
+            ratio(mem_used, mem_total),
+            ui_accent(),
+            &human_size(mem_used),
+            lang.text("内存", "Memory"),
+            &human_size(mem_total),
+        );
+    });
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        gauge_cell(
+            ui,
+            cell_width,
+            ratio(swap_used, swap_total),
+            ui_red(),
+            &human_size(swap_used),
+            "Swap",
+            &human_size(swap_total),
+        );
+        gauge_cell(
+            ui,
+            cell_width,
+            ratio(disk_used, disk_total),
+            ui_green(),
+            &human_size(disk_used),
+            lang.text("存储", "Storage"),
+            &human_size(disk_total),
+        );
+    });
+}
+
+fn gauge_cell(
+    ui: &mut egui::Ui,
+    cell_width: f32,
+    fraction: f32,
+    color: egui::Color32,
+    value: &str,
+    label: &str,
+    total: &str,
+) {
+    let diameter = (cell_width * 0.72).clamp(72.0, 112.0);
+    let cell_height = diameter + scaled(28.0);
+    ui.allocate_ui_with_layout(
+        vec2(cell_width, cell_height),
+        egui::Layout::top_down(egui::Align::Center),
+        |ui| {
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(diameter, diameter), egui::Sense::hover());
+            let center = rect.center();
+            let outer = diameter * 0.5;
+            let thickness = (diameter * 0.115).clamp(6.0, 12.0);
+            let inner = outer - thickness;
+            let painter = ui.painter().clone();
+            ring_arc(
+                &painter,
+                center,
+                inner,
+                outer,
+                0.0,
+                std::f32::consts::TAU,
+                ui_border(),
+            );
+            let fraction = fraction.clamp(0.0, 1.0);
+            if fraction > 0.0 {
+                ring_arc(
+                    &painter,
+                    center,
+                    inner,
+                    outer,
+                    -std::f32::consts::FRAC_PI_2,
+                    fraction * std::f32::consts::TAU,
+                    color,
+                );
+            }
+            painter.text(
+                center - vec2(0.0, scaled(7.0)),
+                egui::Align2::CENTER_CENTER,
+                value,
+                egui::FontId::proportional(scaled(11.5)),
+                ui_text(),
+            );
+            painter.text(
+                center + vec2(0.0, scaled(8.0)),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(scaled(10.0)),
+                color,
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new(total).size(scaled(10.5)).color(ui_text()));
+        },
+    );
+}
+
+fn ring_arc(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    inner: f32,
+    outer: f32,
+    start: f32,
+    sweep: f32,
+    color: egui::Color32,
+) {
+    if sweep <= 0.0 {
+        return;
+    }
+    let segments = ((sweep / std::f32::consts::TAU * 80.0).ceil() as usize).max(2);
+    let mut mesh = egui::Mesh::default();
+    for index in 0..=segments {
+        let angle = start + sweep * index as f32 / segments as f32;
+        let direction = vec2(angle.cos(), angle.sin());
+        mesh.colored_vertex(center + direction * inner, color);
+        mesh.colored_vertex(center + direction * outer, color);
+        if index > 0 {
+            let base = (index as u32 - 1) * 2;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 2, base + 3);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn ratio(used: u64, total: u64) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        (used as f32 / total as f32).clamp(0.0, 1.0)
+    }
 }
 
 fn info_row(ui: &mut egui::Ui, key: &str, value: &str) {
@@ -1792,7 +1996,7 @@ fn empty(ui: &mut egui::Ui, text: &str) {
 }
 
 fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit < UNITS.len() - 1 {

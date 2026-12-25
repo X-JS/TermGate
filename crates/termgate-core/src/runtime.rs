@@ -10,8 +10,9 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::model::{Host, HostId, Tunnel, TunnelStatus};
+use crate::monitor::{self, CpuTicks, MonitorSample, ProbeSnapshot};
 use crate::sftp::{self, RemoteEntry, SftpError, TransferSummary};
-use crate::ssh::{self, PtyEvent, PtyHandle, SshConnection};
+use crate::ssh::{self, PtyEvent, PtyHandle, SshConnection, SshError};
 use crate::tunnel::{self, RunningTunnel};
 use crate::update::{self, UpdateCheckOutcome, UpdateRelease};
 
@@ -92,6 +93,18 @@ pub enum Command {
     SftpDisconnect {
         host_id: HostId,
     },
+    MonitorStart {
+        host_id: HostId,
+        host: Host,
+        jumps: Vec<Host>,
+        /// Connected terminal tab for the same host, reused for probing.
+        tab_id: Option<u64>,
+        /// Sampling interval configured in the settings page.
+        interval_secs: u32,
+    },
+    MonitorStop {
+        host_id: HostId,
+    },
     UpdateCheck {
         request_id: u64,
     },
@@ -150,6 +163,10 @@ pub enum Event {
         transfer_id: u64,
         error: Option<String>,
         summary: Option<TransferSummary>,
+    },
+    MonitorSample {
+        host_id: HostId,
+        result: Result<MonitorSample, String>,
     },
     UpdateChecked {
         request_id: u64,
@@ -247,6 +264,17 @@ impl Drop for CoreHandle {
 
 type SftpSessions = Arc<Mutex<HashMap<HostId, SftpEntry>>>;
 type SftpLocks = Arc<Mutex<HashMap<HostId, Arc<Mutex<()>>>>>;
+type TabConnections = Arc<Mutex<HashMap<u64, Arc<SshConnection>>>>;
+type MonitorConnections = Arc<Mutex<HashMap<HostId, Arc<SshConnection>>>>;
+
+/// Shared handles used by a background host monitor task.
+#[derive(Clone)]
+struct MonitorShared {
+    known_hosts: PathBuf,
+    connections: TabConnections,
+    monitor_connections: MonitorConnections,
+    timeout: Duration,
+}
 
 #[derive(Clone)]
 struct SftpEntry {
@@ -330,6 +358,124 @@ async fn cleanup_closed_session(
     true
 }
 
+async fn monitor_connection(
+    host: &Host,
+    jumps: &[Host],
+    tab_id: Option<u64>,
+    shared: &MonitorShared,
+) -> Result<Arc<SshConnection>, String> {
+    if let Some(tab_id) = tab_id {
+        let reused = shared.connections.lock().await.get(&tab_id).cloned();
+        if let Some(connection) = reused
+            && !connection.is_closed()
+        {
+            return Ok(connection);
+        }
+    }
+    if let Some(connection) = shared
+        .monitor_connections
+        .lock()
+        .await
+        .get(&host.id)
+        .cloned()
+    {
+        if !connection.is_closed() {
+            return Ok(connection);
+        }
+        shared.monitor_connections.lock().await.remove(&host.id);
+    }
+    let connection = ssh::connect(host, jumps, shared.known_hosts.clone(), shared.timeout)
+        .await
+        .map_err(|error| error.to_string())?;
+    let connection = Arc::new(connection);
+    shared
+        .monitor_connections
+        .lock()
+        .await
+        .insert(host.id, connection.clone());
+    Ok(connection)
+}
+
+async fn probe_once(
+    host: &Host,
+    jumps: &[Host],
+    tab_id: Option<u64>,
+    shared: &MonitorShared,
+) -> Result<ProbeSnapshot, String> {
+    let connection = monitor_connection(host, jumps, tab_id, shared).await?;
+    match connection
+        .exec_command(monitor::PROBE_COMMAND, monitor::PROBE_TIMEOUT)
+        .await
+    {
+        Ok(output) => monitor::parse_probe(&output),
+        Err(SshError::Command(_)) => Err(monitor::UNSUPPORTED_ERROR.to_owned()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn next_monitor_sample(
+    host: &Host,
+    jumps: &[Host],
+    tab_id: Option<u64>,
+    shared: &MonitorShared,
+    previous_cpu: &mut Option<CpuTicks>,
+) -> Result<MonitorSample, String> {
+    let mut snapshot = probe_once(host, jumps, tab_id, shared).await?;
+    let mut percent = None;
+    match (previous_cpu.as_ref(), snapshot.cpu) {
+        (Some(previous), Some(current)) => {
+            percent = monitor::cpu_percent(previous, &current);
+        }
+        (None, Some(previous)) => {
+            // Take a quick second reading so the first sample already carries a
+            // meaningful CPU percentage instead of "sampling...".
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if let Ok(second) = probe_once(host, jumps, tab_id, shared).await {
+                if let Some(current) = second.cpu.as_ref() {
+                    percent = monitor::cpu_percent(&previous, current);
+                }
+                snapshot = second;
+            }
+        }
+        _ => {}
+    }
+    *previous_cpu = snapshot.cpu;
+    Ok(monitor::build_sample(snapshot, percent))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_monitor(
+    host_id: HostId,
+    host: Host,
+    jumps: Vec<Host>,
+    tab_id: Option<u64>,
+    interval_secs: u32,
+    shared: MonitorShared,
+    token: CancellationToken,
+    sink: EventSink,
+) {
+    let mut previous_cpu = None;
+    let mut ticker = tokio::time::interval(monitor::interval_from_secs(interval_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = token.cancelled() => break,
+            result = next_monitor_sample(&host, &jumps, tab_id, &shared, &mut previous_cpu) => result,
+        };
+        if token.is_cancelled() {
+            break;
+        }
+        sink.send(Event::MonitorSample { host_id, result });
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => break,
+            _ = ticker.tick() => {}
+        }
+    }
+}
+
 async fn dispatch(
     mut commands: mpsc::UnboundedReceiver<Command>,
     sink: EventSink,
@@ -346,6 +492,9 @@ async fn dispatch(
         Arc::new(Mutex::new(HashMap::new()));
     let sftp_sessions: SftpSessions = Arc::new(Mutex::new(HashMap::new()));
     let sftp_locks: SftpLocks = Arc::new(Mutex::new(HashMap::new()));
+    let monitor_cancels: Arc<Mutex<HashMap<HostId, CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let monitor_connections: MonitorConnections = Arc::new(Mutex::new(HashMap::new()));
     let update_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let timeout = Duration::from_secs(30);
@@ -791,6 +940,69 @@ async fn dispatch(
                     error: None,
                 });
             }
+            Command::MonitorStart {
+                host_id,
+                host,
+                jumps,
+                tab_id,
+                interval_secs,
+            } => {
+                let token = CancellationToken::new();
+                if let Some(previous) = monitor_cancels.lock().await.insert(host_id, token.clone())
+                {
+                    previous.cancel();
+                }
+                if let Some(connection) = monitor_connections.lock().await.remove(&host_id) {
+                    tokio::spawn(async move {
+                        let _ =
+                            tokio::time::timeout(SHUTDOWN_TIMEOUT, connection.disconnect()).await;
+                    });
+                }
+                let shared = MonitorShared {
+                    known_hosts: known_hosts.clone(),
+                    connections: connections.clone(),
+                    monitor_connections: monitor_connections.clone(),
+                    timeout,
+                };
+                let sink = sink.clone();
+                let cancels = monitor_cancels.clone();
+                let monitor_connections_task = monitor_connections.clone();
+                tokio::spawn(async move {
+                    run_monitor(
+                        host_id,
+                        host,
+                        jumps,
+                        tab_id,
+                        interval_secs,
+                        shared,
+                        token,
+                        sink,
+                    )
+                    .await;
+                    let cleanup = {
+                        let guard = cancels.lock().await;
+                        guard.get(&host_id).is_none_or(|token| token.is_cancelled())
+                    };
+                    if cleanup
+                        && let Some(connection) =
+                            monitor_connections_task.lock().await.remove(&host_id)
+                    {
+                        let _ =
+                            tokio::time::timeout(SHUTDOWN_TIMEOUT, connection.disconnect()).await;
+                    }
+                });
+            }
+            Command::MonitorStop { host_id } => {
+                if let Some(token) = monitor_cancels.lock().await.remove(&host_id) {
+                    token.cancel();
+                }
+                if let Some(connection) = monitor_connections.lock().await.remove(&host_id) {
+                    tokio::spawn(async move {
+                        let _ =
+                            tokio::time::timeout(SHUTDOWN_TIMEOUT, connection.disconnect()).await;
+                    });
+                }
+            }
             Command::UpdateCheck { request_id } => {
                 let sink = sink.clone();
                 let cancels = update_cancels.clone();
@@ -852,6 +1064,9 @@ async fn dispatch(
                 for (_, (_, token)) in sftp_cancels.lock().await.drain() {
                     token.cancel();
                 }
+                for (_, token) in monitor_cancels.lock().await.drain() {
+                    token.cancel();
+                }
                 for (_, token) in update_cancels.lock().await.drain() {
                     token.cancel();
                 }
@@ -868,6 +1083,12 @@ async fn dispatch(
                     }));
                 }
                 for (_, connection) in connections.lock().await.drain() {
+                    tasks.push(tokio::spawn(async move {
+                        let _ =
+                            tokio::time::timeout(SHUTDOWN_TIMEOUT, connection.disconnect()).await;
+                    }));
+                }
+                for (_, connection) in monitor_connections.lock().await.drain() {
                     tasks.push(tokio::spawn(async move {
                         let _ =
                             tokio::time::timeout(SHUTDOWN_TIMEOUT, connection.disconnect()).await;

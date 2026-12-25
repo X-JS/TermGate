@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use termgate_core::model::{Host, HostId, HostStatus, SessionTab, Tunnel, TunnelStatus};
+use termgate_core::monitor::MonitorSample;
 use termgate_core::secret::SecretVault;
 use termgate_core::sftp::RemoteEntry;
 use termgate_core::store::Store;
@@ -44,6 +45,8 @@ pub struct UiSettings {
     pub scrollback: usize,
     pub connect_timeout: u32,
     pub keepalive: u32,
+    /// Resource monitor sampling interval in seconds.
+    pub monitor_interval: u32,
     pub auto_reconnect: bool,
     pub download_dir: String,
     pub osc52: bool,
@@ -60,6 +63,7 @@ impl Default for UiSettings {
             scrollback: 10_000,
             connect_timeout: 30,
             keepalive: 15,
+            monitor_interval: termgate_core::monitor::DEFAULT_INTERVAL_SECS,
             auto_reconnect: false,
             download_dir: default_download_dir(),
             osc52: false,
@@ -352,11 +356,19 @@ pub struct AppState {
     pub last_update_check: i64,
     pub cached_update_release: Option<UpdateRelease>,
     pub logs: Vec<LogEntry>,
+    pub monitor: HashMap<HostId, HostMonitorState>,
     // Master key used to encrypt credentials in SQLite. None when the OS
     // keychain is unavailable; credentials then stay memory-only.
     pub vault: Option<SecretVault>,
     pub vault_error: Option<String>,
     pub recovered_from_backup: bool,
+}
+
+/// Latest resource monitor sample and status for one host.
+#[derive(Clone, Default)]
+pub struct HostMonitorState {
+    pub sample: Option<MonitorSample>,
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -426,6 +438,12 @@ fn settings_from_store(store: Option<&Store>) -> UiSettings {
     }
     if let Some(value) = get("keepalive").and_then(|value| value.parse::<u32>().ok()) {
         settings.keepalive = value.clamp(1, 120);
+    }
+    if let Some(value) = get("monitor_interval").and_then(|value| value.parse::<u32>().ok()) {
+        settings.monitor_interval = value.clamp(
+            termgate_core::monitor::MIN_INTERVAL_SECS,
+            termgate_core::monitor::MAX_INTERVAL_SECS,
+        );
     }
     settings
 }
@@ -667,6 +685,12 @@ impl AppState {
         store
             .save_setting("keepalive", &self.settings.keepalive.to_string())
             .map_err(|error| error.to_string())?;
+        store
+            .save_setting(
+                "monitor_interval",
+                &self.settings.monitor_interval.to_string(),
+            )
+            .map_err(|error| error.to_string())?;
         // Keep a snapshot so an accidentally deleted database can be restored.
         let _ = store.backup_to(path.with_extension("db.bak"));
         Ok(())
@@ -711,6 +735,7 @@ impl AppState {
             last_update_check: 0,
             cached_update_release: None,
             logs: Vec::new(),
+            monitor: HashMap::new(),
             vault: None,
             vault_error: None,
             recovered_from_backup: false,

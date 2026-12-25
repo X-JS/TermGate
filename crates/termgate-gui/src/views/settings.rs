@@ -214,6 +214,20 @@ pub fn show(
                         );
                         ui.end_row();
                         ui.label(
+                            RichText::new(lang.text("监控刷新间隔", "Monitor refresh interval"))
+                                .size(scaled(11.0))
+                                .color(ui_muted()),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut settings.monitor_interval)
+                                .range(
+                                    termgate_core::monitor::MIN_INTERVAL_SECS
+                                        ..=termgate_core::monitor::MAX_INTERVAL_SECS,
+                                )
+                                .suffix(lang.text(" 秒", " s")),
+                        );
+                        ui.end_row();
+                        ui.label(
                             RichText::new(lang.text("自动重连", "Auto reconnect"))
                                 .size(scaled(11.0))
                                 .color(ui_muted()),

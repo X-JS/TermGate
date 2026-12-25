@@ -14,6 +14,7 @@ use termgate_core::tunnel;
 #[derive(Clone)]
 struct TestServer {
     direct_tcpip: Arc<AtomicUsize>,
+    probe_calls: Arc<AtomicUsize>,
     forwarded_channels: std::collections::HashSet<ChannelId>,
 }
 
@@ -23,6 +24,7 @@ impl russh::server::Server for TestServer {
     fn new_client(&mut self, _: Option<SocketAddr>) -> Self {
         Self {
             direct_tcpip: self.direct_tcpip.clone(),
+            probe_calls: self.probe_calls.clone(),
             forwarded_channels: std::collections::HashSet::new(),
         }
     }
@@ -61,6 +63,35 @@ impl russh::server::Handler for TestServer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let _ = session.channel_success(channel);
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let command = String::from_utf8_lossy(data);
+        let _ = session.channel_success(channel);
+        if command.contains("__TG_CPU__") {
+            let call = self.probe_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let user = 100 * call;
+            let idle = 50 * call + 50;
+            let output = format!(
+                "__TG_CPU__\ncpu  {user} 0 0 {idle}\n__TG_MEM__\nMemTotal: 2048000 kB\nMemAvailable: 1024000 kB\nSwapTotal: 1024000 kB\nSwapFree: 512000 kB\n__TG_DF__\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 104857600 20971520 78643200 22% /\n"
+            );
+            let _ = session.data(channel, output.into_bytes());
+            let _ = session.exit_status_request(channel, 0);
+        } else if command == "fail" {
+            let _ = session.extended_data(channel, 1, b"boom".to_vec());
+            let _ = session.exit_status_request(channel, 2);
+        } else {
+            let _ = session.data(channel, b"ok\n".to_vec());
+            let _ = session.exit_status_request(channel, 0);
+        }
+        let _ = session.eof(channel);
+        let _ = session.close(channel);
         Ok(())
     }
 
@@ -143,6 +174,7 @@ async fn start_counted_server() -> (u16, Arc<AtomicUsize>) {
     let direct_tcpip = Arc::new(AtomicUsize::new(0));
     let mut server = TestServer {
         direct_tcpip: direct_tcpip.clone(),
+        probe_calls: Arc::new(AtomicUsize::new(0)),
         forwarded_channels: std::collections::HashSet::new(),
     };
     tokio::spawn(async move {
@@ -498,6 +530,123 @@ fn core_sftp_without_session_reports_not_connected() {
     }
     assert_eq!(listing_error.as_deref(), Some("SFTP 错误: 未连接"));
     assert_eq!(session_disconnects, 2);
+    drop(core);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn exec_command_returns_stderr_for_failed_commands() {
+    let port = start_server().await;
+    let connection = ssh::connect(
+        &test_host(port),
+        &[],
+        known_hosts_path(),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("connect");
+    let output = connection
+        .exec_command("echo hi", Duration::from_secs(5))
+        .await
+        .expect("exec");
+    assert_eq!(output, "ok\n");
+    let error = connection
+        .exec_command("fail", Duration::from_secs(5))
+        .await
+        .expect_err("failed command");
+    let message = error.to_string();
+    assert!(message.contains("退出码 2"), "{message}");
+    assert!(message.contains("boom"), "{message}");
+}
+
+#[tokio::test]
+async fn exec_command_runs_remote_monitor_probe() {
+    let port = start_server().await;
+    let connection = ssh::connect(
+        &test_host(port),
+        &[],
+        known_hosts_path(),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("connect");
+    let output = connection
+        .exec_command(
+            termgate_core::monitor::PROBE_COMMAND,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("probe");
+    let snapshot = termgate_core::monitor::parse_probe(&output).expect("snapshot");
+    assert_eq!(snapshot.mem_total, 2048000 * 1024);
+    assert_eq!(snapshot.disks.len(), 1);
+}
+
+#[test]
+fn runtime_monitor_emits_samples_until_stopped() {
+    use std::time::Instant;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = rt.block_on(start_server());
+    let data_dir = std::env::temp_dir().join(format!(
+        "termgate-runtime-monitor-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let core = CoreHandle::start(data_dir.clone(), Arc::new(|| {}));
+    let mut host = test_host(port);
+    host.id = 7;
+    core.send(Command::MonitorStart {
+        host_id: 7,
+        host,
+        jumps: Vec::new(),
+        tab_id: None,
+        interval_secs: 10,
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut sample = None;
+    while Instant::now() < deadline && sample.is_none() {
+        while let Some(event) = core.try_recv() {
+            if let Event::MonitorSample { host_id: 7, result } = event {
+                match result {
+                    Ok(value) => sample = Some(value),
+                    Err(error) => panic!("monitor failed: {error}"),
+                }
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let sample = sample.expect("expected MonitorSample");
+    assert_eq!(sample.mem_total, 2048000 * 1024);
+    assert_eq!(sample.swap_total, 1024000 * 1024);
+    assert!(
+        sample.cpu_percent.is_some(),
+        "first sample should include CPU usage"
+    );
+    assert_eq!(sample.disks.len(), 1);
+
+    core.send(Command::MonitorStop { host_id: 7 });
+    core.send(Command::Shutdown);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut done = false;
+    while Instant::now() < deadline && !done {
+        while let Some(event) = core.try_recv() {
+            if matches!(event, Event::ShutdownDone) {
+                done = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(done, "expected ShutdownDone event");
     drop(core);
     drop(rt);
     let _ = std::fs::remove_dir_all(&data_dir);
