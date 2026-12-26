@@ -22,9 +22,14 @@ pub enum SftpError {
     Io(#[from] std::io::Error),
     #[error("远端路径必须是绝对路径")]
     RelativePath,
+    #[error("文件不是文本，无法预览")]
+    NotText,
     #[error("传输已取消")]
     Cancelled,
 }
+
+/// Maximum number of bytes read for an SFTP text preview.
+pub const PREVIEW_MAX_BYTES: u64 = 256 * 1024;
 
 impl From<russh_sftp::client::error::Error> for SftpError {
     fn from(error: russh_sftp::client::error::Error) -> Self {
@@ -40,6 +45,13 @@ pub struct RemoteEntry {
     pub size: u64,
     pub mode: String,
     pub mtime: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextPreview {
+    pub content: String,
+    pub truncated: bool,
+    pub size: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +131,58 @@ pub async fn rename(sftp: &SftpSession, old: &str, new: &str) -> Result<(), Sftp
     let new = normalize_remote_path(new)?;
     sftp.rename(old, new).await?;
     Ok(())
+}
+
+/// Read up to `max_bytes` from a remote file and decode the bytes as UTF-8
+/// text. `truncated` is set when the file contains more bytes than were read.
+pub async fn read_text(
+    sftp: &SftpSession,
+    path: &str,
+    max_bytes: u64,
+) -> Result<TextPreview, SftpError> {
+    let path = normalize_remote_path(path)?;
+    let metadata = sftp.metadata(&path).await?;
+    if metadata.file_type().is_dir() {
+        return Err(SftpError::Sftp("不能预览目录".into()));
+    }
+    let mut file = sftp.open(&path).await?;
+    let limit = max_bytes.max(1) as usize;
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut truncated = false;
+    loop {
+        let remaining = limit.saturating_sub(bytes.len());
+        if remaining == 0 {
+            truncated = file.read(&mut chunk[..1]).await? > 0;
+            break;
+        }
+        let want = remaining.min(chunk.len());
+        let read = file.read(&mut chunk[..want]).await?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    if bytes.contains(&0) {
+        return Err(SftpError::NotText);
+    }
+    let content = decode_text(&bytes);
+    let size = metadata.len().max(bytes.len() as u64);
+    Ok(TextPreview {
+        content,
+        truncated,
+        size,
+    })
+}
+
+fn decode_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(error) if error.error_len().is_none() => {
+            String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+        }
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 pub async fn upload(
@@ -424,6 +488,17 @@ mod tests {
             temp_path(&target),
             PathBuf::from("/tmp/dir/file.txt.termgate-part")
         );
+    }
+
+    #[test]
+    fn preview_text_decodes_utf8_and_drops_split_trailing_sequence() {
+        assert_eq!(decode_text(b"plain text"), "plain text");
+        assert_eq!(decode_text("中文".as_bytes()), "中文");
+        let mut split = "中文".as_bytes().to_vec();
+        split.pop();
+        assert_eq!(decode_text(&split), "中");
+        let invalid = [b'a', 0xff, b'b'];
+        assert_eq!(decode_text(&invalid), "a\u{fffd}b");
     }
 }
 

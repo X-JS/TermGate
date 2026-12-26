@@ -122,6 +122,7 @@ pub fn backend_error(lang: Language, message: &str) -> String {
         ("SSH 协议错误: ", "SSH protocol error: "),
         ("SFTP 错误: ", "SFTP error: "),
         ("读取文件错误: ", "File read error: "),
+        ("文件不是文本，无法预览", "File is not text and cannot be previewed"),
         ("远程路径必须是绝对路径", "Remote path must be absolute"),
         ("操作已取消", "Operation cancelled"),
         ("本地端口无效", "Invalid local port"),
@@ -141,6 +142,15 @@ pub fn backend_error(lang: Language, message: &str) -> String {
         ("SHA-256 校验失败", "SHA-256 checksum verification failed"),
         ("更新地址必须使用 HTTPS", "Update URL must use HTTPS"),
         ("文件操作失败: ", "File operation failed: "),
+        ("远端命令执行失败: ", "Remote command failed: "),
+        (
+            "远端系统不支持资源监控",
+            "Remote host does not support resource monitoring (Linux only)",
+        ),
+        (
+            "无法解析远端监控输出",
+            "Failed to parse remote monitor output",
+        ),
     ] {
         if let Some(rest) = message.strip_prefix(zh) {
             return format!("{en}{rest}");

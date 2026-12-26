@@ -1,6 +1,22 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Ensures only one TermGate process runs per user session.
+///
+/// Returns `true` for the primary instance. If another instance already owns
+/// the single-instance lock, its main window is brought back to the foreground
+/// and `false` is returned so this process can exit.
+pub fn acquire_single_instance() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::acquire_single_instance()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 /// Native system-tray icon used to keep TermGate alive while its window is hidden.
 ///
 /// On Windows this owns a small hidden window on a dedicated thread that receives
@@ -20,6 +36,8 @@ struct TrayShared {
     ctx: egui::Context,
     #[cfg(windows)]
     taskbar_created_msg: std::sync::atomic::AtomicU32,
+    #[cfg(windows)]
+    show_request_msg: std::sync::atomic::AtomicU32,
 }
 
 impl TrayIcon {
@@ -31,6 +49,8 @@ impl TrayIcon {
             ctx: ctx.clone(),
             #[cfg(windows)]
             taskbar_created_msg: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(windows)]
+            show_request_msg: std::sync::atomic::AtomicU32::new(0),
         });
         #[cfg(windows)]
         {
@@ -85,21 +105,26 @@ mod windows_impl {
     use std::mem::size_of;
     use std::ptr;
     use std::sync::Arc;
+    use std::sync::OnceLock;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-        IDI_APPLICATION, LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-        TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
+        DispatchMessageW, FindWindowW, GWLP_USERDATA, GetCursorPos, GetMessageW,
+        GetWindowLongPtrW, IDI_APPLICATION, LoadIconW, MF_STRING, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
     };
 
     use super::{TrayIcon, TrayShared};
@@ -109,6 +134,46 @@ mod windows_impl {
     const MENU_SHOW: usize = 1;
     const MENU_EXIT: usize = 2;
     const APP_ICON_ID: usize = 1;
+    const TRAY_WINDOW_CLASS: &str = "TermGateTrayWindow";
+    const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\TermGateSingleInstance";
+    const SHOW_REQUEST_MESSAGE_NAME: &str = "TermGateShowMainWindow";
+
+    static INSTANCE_MUTEX: OnceLock<isize> = OnceLock::new();
+
+    pub(super) fn acquire_single_instance() -> bool {
+        let name = utf16(SINGLE_INSTANCE_MUTEX_NAME);
+        let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return true;
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                CloseHandle(handle);
+            }
+            notify_existing_instance();
+            return false;
+        }
+        let _ = INSTANCE_MUTEX.set(handle as isize);
+        true
+    }
+
+    fn notify_existing_instance() {
+        let class_name = utf16(TRAY_WINDOW_CLASS);
+        let message_name = utf16(SHOW_REQUEST_MESSAGE_NAME);
+        let show_message = unsafe { RegisterWindowMessageW(message_name.as_ptr()) };
+        for _ in 0..60 {
+            let hwnd = unsafe { FindWindowW(class_name.as_ptr(), ptr::null()) };
+            if !hwnd.is_null() {
+                if show_message != 0 {
+                    unsafe {
+                        PostMessageW(hwnd, show_message, 0, 0);
+                    }
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 
     pub(super) fn start(shared: Arc<TrayShared>) -> TrayIcon {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<isize>();
@@ -159,7 +224,7 @@ mod windows_impl {
 
     unsafe fn create_window(shared: &Arc<TrayShared>) -> HWND {
         let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
-        let class_name = utf16("TermGateTrayWindow");
+        let class_name = utf16(TRAY_WINDOW_CLASS);
         let window_name = utf16("TermGate");
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -205,6 +270,11 @@ mod windows_impl {
         shared
             .taskbar_created_msg
             .store(taskbar_msg, Ordering::Relaxed);
+        let show_request = utf16(SHOW_REQUEST_MESSAGE_NAME);
+        let show_msg = unsafe { RegisterWindowMessageW(show_request.as_ptr()) };
+        shared
+            .show_request_msg
+            .store(show_msg, Ordering::Relaxed);
         hwnd
     }
 
@@ -345,6 +415,11 @@ mod windows_impl {
         let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayShared;
         if !raw.is_null() {
             let shared = unsafe { &*raw };
+            let show_msg = shared.show_request_msg.load(Ordering::Relaxed);
+            if show_msg != 0 && msg == show_msg {
+                request_show(shared);
+                return 0;
+            }
             let taskbar_msg = shared.taskbar_created_msg.load(Ordering::Relaxed);
             if taskbar_msg != 0 && msg == taskbar_msg {
                 unsafe {

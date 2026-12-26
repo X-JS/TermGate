@@ -36,6 +36,8 @@ pub enum SshError {
     Connect(String),
     #[error("SSH 协议错误: {0}")]
     Protocol(String),
+    #[error("远端命令执行失败: {0}")]
+    Command(String),
 }
 
 impl From<russh::Error> for SshError {
@@ -135,6 +137,53 @@ impl SshConnection {
             .channel_open_direct_tcpip(remote_host, remote_port as u32, "127.0.0.1", 0)
             .await
             .map_err(SshError::from)
+    }
+
+    /// Run a one-shot command on a new session channel and capture stdout.
+    pub async fn exec_command(&self, command: &str, timeout: Duration) -> Result<String, SshError> {
+        let run = async {
+            let mut channel = self
+                .handle
+                .channel_open_session()
+                .await
+                .map_err(SshError::from)?;
+            channel.exec(true, command).await.map_err(SshError::from)?;
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut exit_status = None;
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                    ChannelMsg::ExtendedData { data, ext } => {
+                        if ext == 1 {
+                            stderr.extend_from_slice(&data);
+                        } else {
+                            stdout.extend_from_slice(&data);
+                        }
+                    }
+                    ChannelMsg::ExitStatus {
+                        exit_status: status,
+                    } => exit_status = Some(status),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            let _ = channel.close().await;
+            if let Some(status) = exit_status
+                && status != 0
+            {
+                let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
+                return Err(SshError::Command(if detail.is_empty() {
+                    format!("退出码 {status}")
+                } else {
+                    format!("退出码 {status}: {detail}")
+                }));
+            }
+            Ok(String::from_utf8_lossy(&stdout).into_owned())
+        };
+        tokio::time::timeout(timeout, run)
+            .await
+            .map_err(|_| SshError::Timeout)?
     }
 
     pub fn is_closed(&self) -> bool {

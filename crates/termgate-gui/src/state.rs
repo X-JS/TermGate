@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use termgate_core::model::{Host, HostId, HostStatus, SessionTab, Tunnel, TunnelStatus};
+use termgate_core::monitor::MonitorSample;
 use termgate_core::secret::SecretVault;
 use termgate_core::sftp::RemoteEntry;
 use termgate_core::store::Store;
@@ -44,6 +45,8 @@ pub struct UiSettings {
     pub scrollback: usize,
     pub connect_timeout: u32,
     pub keepalive: u32,
+    /// Resource monitor sampling interval in seconds.
+    pub monitor_interval: u32,
     pub auto_reconnect: bool,
     pub download_dir: String,
     pub osc52: bool,
@@ -60,6 +63,7 @@ impl Default for UiSettings {
             scrollback: 10_000,
             connect_timeout: 30,
             keepalive: 15,
+            monitor_interval: termgate_core::monitor::DEFAULT_INTERVAL_SECS,
             auto_reconnect: false,
             download_dir: default_download_dir(),
             osc52: false,
@@ -71,18 +75,18 @@ impl Default for UiSettings {
 #[derive(Clone, Debug)]
 pub struct TunnelDraft {
     pub name: String,
-    pub local_port: u16,
+    pub local_port: String,
     pub remote_host: String,
-    pub remote_port: u16,
+    pub remote_port: String,
 }
 
 impl Default for TunnelDraft {
     fn default() -> Self {
         Self {
             name: String::new(),
-            local_port: 13306,
-            remote_host: "127.0.0.1".into(),
-            remote_port: 3306,
+            local_port: String::new(),
+            remote_host: String::new(),
+            remote_port: String::new(),
         }
     }
 }
@@ -167,6 +171,26 @@ pub enum SftpDialog {
     NewFolder { name: String },
     Rename { path: String, name: String },
     Delete { path: String, is_dir: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SftpPreviewState {
+    Loading,
+    Ready {
+        content: String,
+        truncated: bool,
+        size: u64,
+    },
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct SftpPreview {
+    pub host_id: HostId,
+    pub path: String,
+    pub name: String,
+    pub request_id: u64,
+    pub state: SftpPreviewState,
 }
 
 #[derive(Clone, Debug)]
@@ -345,6 +369,7 @@ pub struct AppState {
     pub sftp_expanded: HashSet<(HostId, String)>,
     pub sftp_op_targets: HashMap<u64, SftpOpTarget>,
     pub sftp_upload_targets: HashMap<u64, (HostId, String)>,
+    pub sftp_preview: Option<SftpPreview>,
     pub sftp_transfers: Vec<SftpTransfer>,
     pub sftp_transfer_seq: u64,
     pub transfer_list_open: bool,
@@ -352,11 +377,19 @@ pub struct AppState {
     pub last_update_check: i64,
     pub cached_update_release: Option<UpdateRelease>,
     pub logs: Vec<LogEntry>,
+    pub monitor: HashMap<HostId, HostMonitorState>,
     // Master key used to encrypt credentials in SQLite. None when the OS
     // keychain is unavailable; credentials then stay memory-only.
     pub vault: Option<SecretVault>,
     pub vault_error: Option<String>,
     pub recovered_from_backup: bool,
+}
+
+/// Latest resource monitor sample and status for one host.
+#[derive(Clone, Default)]
+pub struct HostMonitorState {
+    pub sample: Option<MonitorSample>,
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -426,6 +459,12 @@ fn settings_from_store(store: Option<&Store>) -> UiSettings {
     }
     if let Some(value) = get("keepalive").and_then(|value| value.parse::<u32>().ok()) {
         settings.keepalive = value.clamp(1, 120);
+    }
+    if let Some(value) = get("monitor_interval").and_then(|value| value.parse::<u32>().ok()) {
+        settings.monitor_interval = value.clamp(
+            termgate_core::monitor::MIN_INTERVAL_SECS,
+            termgate_core::monitor::MAX_INTERVAL_SECS,
+        );
     }
     settings
 }
@@ -667,6 +706,12 @@ impl AppState {
         store
             .save_setting("keepalive", &self.settings.keepalive.to_string())
             .map_err(|error| error.to_string())?;
+        store
+            .save_setting(
+                "monitor_interval",
+                &self.settings.monitor_interval.to_string(),
+            )
+            .map_err(|error| error.to_string())?;
         // Keep a snapshot so an accidentally deleted database can be restored.
         let _ = store.backup_to(path.with_extension("db.bak"));
         Ok(())
@@ -704,6 +749,7 @@ impl AppState {
             sftp_expanded: HashSet::new(),
             sftp_op_targets: HashMap::new(),
             sftp_upload_targets: HashMap::new(),
+            sftp_preview: None,
             sftp_transfers: Vec::new(),
             sftp_transfer_seq: 0,
             transfer_list_open: false,
@@ -711,6 +757,7 @@ impl AppState {
             last_update_check: 0,
             cached_update_release: None,
             logs: Vec::new(),
+            monitor: HashMap::new(),
             vault: None,
             vault_error: None,
             recovered_from_backup: false,
@@ -759,9 +806,9 @@ impl AppState {
         self.tunnel_edit = Some(tunnel.id);
         self.tunnel_draft = TunnelDraft {
             name: tunnel.name.clone(),
-            local_port: tunnel.local_port,
+            local_port: tunnel.local_port.to_string(),
             remote_host: tunnel.remote_host.clone(),
-            remote_port: tunnel.remote_port,
+            remote_port: tunnel.remote_port.to_string(),
         };
     }
 
@@ -875,10 +922,14 @@ impl AppState {
     }
 
     /// Single-clicking a host loads its session panel without connecting.
+    /// When the host already has an open terminal tab, switch to it.
     pub fn select_host(&mut self, host_id: HostId) {
         if self.hosts.iter().any(|host| host.id == host_id) {
             self.selected_host = Some(host_id);
             self.right_open = true;
+            if let Some(tab) = self.tabs.iter().find(|tab| tab.host_id == host_id) {
+                self.active_tab = Some(tab.id);
+            }
         }
     }
 
@@ -1038,6 +1089,30 @@ impl AppState {
             .retain(|_, target| target.host_id != host_id);
         self.sftp_upload_targets
             .retain(|_, (host, _)| *host != host_id);
+        if self
+            .sftp_preview
+            .as_ref()
+            .is_some_and(|preview| preview.host_id == host_id)
+        {
+            self.sftp_preview = None;
+        }
+    }
+
+    /// Open a loading text preview for `path` and return its request id.
+    pub fn open_sftp_preview(&mut self, host_id: HostId, path: String, name: String) -> u64 {
+        let request_id = self.next_sftp_request();
+        self.sftp_preview = Some(SftpPreview {
+            host_id,
+            path,
+            name,
+            request_id,
+            state: SftpPreviewState::Loading,
+        });
+        request_id
+    }
+
+    pub fn close_sftp_preview(&mut self) {
+        self.sftp_preview = None;
     }
 
     pub fn sftp_prune_expired_expanded(&mut self, host_id: HostId, now: f64) {

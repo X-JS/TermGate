@@ -12,8 +12,9 @@ use termgate_core::update::{UpdateCheckOutcome, UpdateRelease};
 use crate::i18n::host_status_label;
 use crate::mock::LogLevel;
 use crate::state::{
-    AppState, SftpConnectionState, SftpDirCache, SftpDirState, SftpOpTarget, SftpRequestKind,
-    SftpRequestRoute, TransferKind, TransferStatus, UiSettings, status_color,
+    AppState, HostMonitorState, RightTab, SftpConnectionState, SftpDirCache, SftpDirState,
+    SftpOpTarget, SftpPreviewState, SftpRequestKind, SftpRequestRoute, TransferKind,
+    TransferStatus, UiSettings, status_color,
 };
 use crate::theme::*;
 use crate::views;
@@ -34,6 +35,10 @@ pub struct TermGateApp {
     toast: Option<Toast>,
     update: UpdateUiState,
     update_dialog_open: bool,
+    monitor_host: Option<HostId>,
+    monitor_tab: Option<u64>,
+    hidden_to_tray: bool,
+    background: bool,
     tray: crate::tray::TrayIcon,
     exiting: bool,
     exit_close_sent: bool,
@@ -47,6 +52,7 @@ enum UpdateUiState {
     Checking {
         request_id: u64,
         manual: bool,
+        from_dialog: bool,
     },
     Available(UpdateRelease),
     UpToDate {
@@ -72,6 +78,7 @@ enum UpdateUiState {
 enum UpdateDialogAction {
     Check,
     Download,
+    Dismiss,
     CancelDownload,
     InstallAndExit,
     OpenLocation,
@@ -130,6 +137,10 @@ impl TermGateApp {
             toast: None,
             update: UpdateUiState::Idle,
             update_dialog_open: false,
+            monitor_host: None,
+            monitor_tab: None,
+            hidden_to_tray: false,
+            background: false,
             tray,
             exiting: false,
             exit_close_sent: false,
@@ -137,7 +148,12 @@ impl TermGateApp {
             egui_time_base,
         };
         if let Some(release) = app.state.cached_update_release.clone() {
-            app.update = UpdateUiState::Available(release);
+            if termgate_core::update::is_newer(&release.version, env!("CARGO_PKG_VERSION")) {
+                app.update = UpdateUiState::Available(release);
+            } else {
+                app.state.cached_update_release = None;
+                let _ = app.state.save();
+            }
         }
         let now = chrono::Utc::now().timestamp();
         if app.state.settings.check_updates
@@ -150,6 +166,7 @@ impl TermGateApp {
             app.update = UpdateUiState::Checking {
                 request_id,
                 manual: false,
+                from_dialog: false,
             };
         }
         crate::theme::apply_font_size(ctx, app.state.settings.font_size);
@@ -192,13 +209,149 @@ impl TermGateApp {
         ssh::resolve_proxy_jumps(host, &self.state.hosts)
     }
 
+    /// Start or stop resource monitoring for the host shown in the info tab.
+    ///
+    /// Hosts with a connected terminal session are monitored automatically and
+    /// reuse that connection. Other hosts can be monitored on demand from the
+    /// info panel, which opens a dedicated monitor connection.
+    fn sync_monitor_target(&mut self) {
+        if self.background {
+            self.pause_monitor();
+            return;
+        }
+        let view_host = if self.state.right_open && self.state.right_tab == RightTab::Info {
+            self.state.panel_host().map(|host| host.id)
+        } else {
+            None
+        };
+        if let Some(current) = self.monitor_host {
+            let host_changed = view_host != Some(current);
+            let tab_closed = self.monitor_tab.is_some_and(|tab_id| {
+                self.state
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .is_none_or(|tab| tab.status != HostStatus::Connected)
+            });
+            if host_changed || tab_closed {
+                self.core.send(Command::MonitorStop { host_id: current });
+                self.monitor_host = None;
+                self.monitor_tab = None;
+                self.state.monitor.remove(&current);
+            }
+        }
+        if self.monitor_host.is_none()
+            && let Some(host_id) = view_host
+            && let Some(tab_id) = self
+                .state
+                .tabs
+                .iter()
+                .find(|tab| tab.host_id == host_id && tab.status == HostStatus::Connected)
+                .map(|tab| tab.id)
+        {
+            self.monitor_host = Some(host_id);
+            self.monitor_tab = Some(tab_id);
+            self.start_monitor(host_id, Some(tab_id));
+        }
+    }
+
+    fn start_monitor(&mut self, host_id: HostId, tab_id: Option<u64>) {
+        let Some(host) = self
+            .state
+            .hosts
+            .iter()
+            .find(|host| host.id == host_id)
+            .cloned()
+        else {
+            return;
+        };
+        let tab_id = tab_id.filter(|tab_id| {
+            self.state
+                .tabs
+                .iter()
+                .any(|tab| tab.id == *tab_id && tab.status == HostStatus::Connected)
+        });
+        let jumps = self.resolved_jumps(&host);
+        self.state
+            .monitor
+            .insert(host_id, HostMonitorState::default());
+        self.core.send(Command::MonitorStart {
+            host_id,
+            host,
+            jumps,
+            tab_id,
+            interval_secs: self.state.settings.monitor_interval,
+        });
+    }
+
+    /// Stop sampling while the window is hidden in the tray or minimized.
+    fn pause_monitor(&mut self) {
+        if let Some(host_id) = self.monitor_host.take() {
+            self.core.send(Command::MonitorStop { host_id });
+            self.monitor_tab = None;
+        }
+    }
+
+    fn set_background(&mut self, background: bool) {
+        if self.background == background {
+            return;
+        }
+        self.background = background;
+        if background {
+            self.pause_monitor();
+        }
+    }
+
+    /// Retry sampling for the currently monitored host shown in the info panel.
+    fn retry_monitor(&mut self, host_id: HostId) {
+        if self.monitor_host == Some(host_id) {
+            self.start_monitor(host_id, self.monitor_tab);
+        }
+    }
+
+    fn apply_settings_draft(&mut self, ctx: &egui::Context, draft: UiSettings) {
+        let previous_interval = self.state.settings.monitor_interval;
+        let font_size = draft.font_size;
+        let theme = draft.theme;
+        self.state.settings = draft;
+        crate::theme::apply_font_size(ctx, font_size);
+        crate::theme::apply_theme(ctx, theme);
+        let _ = self.state.save();
+        if self.state.settings.monitor_interval != previous_interval
+            && let Some(host_id) = self.monitor_host
+        {
+            self.start_monitor(host_id, self.monitor_tab);
+        }
+    }
+
     fn start_update_check(&mut self, manual: bool) {
         let now = chrono::Utc::now().timestamp();
         let request_id = self.state.next_update_request();
+        let from_dialog = self.update_dialog_open;
         self.state.last_update_check = now;
         let _ = self.state.save();
-        self.update = UpdateUiState::Checking { request_id, manual };
+        self.update = UpdateUiState::Checking {
+            request_id,
+            manual,
+            from_dialog,
+        };
+        if manual {
+            self.update_dialog_open = true;
+        }
         self.core.send(Command::UpdateCheck { request_id });
+    }
+
+    fn update_check_modal_active(&self) -> bool {
+        self.update_dialog_open
+            && matches!(self.update, UpdateUiState::Checking { manual: true, .. })
+    }
+
+    fn cancel_update_check(&mut self) {
+        if let UpdateUiState::Checking { request_id, .. } = self.update {
+            self.core.send(Command::UpdateCancel { request_id });
+            self.update = UpdateUiState::Idle;
+        }
+        self.update_dialog_open = false;
     }
 
     fn start_update_download(&mut self, release: UpdateRelease) {
@@ -619,7 +772,7 @@ impl TermGateApp {
         }
     }
 
-    fn group_manager_dialog(&mut self, ctx: &egui::Context) {
+    fn group_manager_dialog(&mut self, ctx: &egui::Context, allow_outside_close: bool) {
         if !self.group_manager.open {
             return;
         }
@@ -634,6 +787,7 @@ impl TermGateApp {
             &self.state.groups,
             &counts,
             lang,
+            allow_outside_close,
         );
         match action {
             Some(views::groups::Action::Add(name)) => {
@@ -999,6 +1153,46 @@ impl TermGateApp {
                         }
                     }
                 }
+                Event::SftpText {
+                    request_id,
+                    host_id,
+                    path,
+                    result,
+                } => {
+                    let matches = self.state.sftp_preview.as_ref().is_some_and(|preview| {
+                        preview.request_id == request_id
+                            && preview.host_id == host_id
+                            && preview.path == path
+                    });
+                    if !matches {
+                        continue;
+                    }
+                    let next_state = match result {
+                        Ok(preview) => SftpPreviewState::Ready {
+                            content: preview.content,
+                            truncated: preview.truncated,
+                            size: preview.size,
+                        },
+                        Err(error) => {
+                            let error = crate::i18n::backend_error(lang, &error);
+                            self.state.log_host(
+                                host_id,
+                                LogLevel::Error,
+                                if lang.is_zh() {
+                                    format!("读取文件失败 {path}：{error}")
+                                } else {
+                                    format!("Failed to read file {path}: {error}")
+                                },
+                            );
+                            SftpPreviewState::Error(error)
+                        }
+                    };
+                    if let Some(preview) = self.state.sftp_preview.as_mut()
+                        && preview.request_id == request_id
+                    {
+                        preview.state = next_state;
+                    }
+                }
                 Event::SftpOpDone { request_id, error } => {
                     let target = self.state.sftp_op_targets.remove(&request_id);
                     let host_id = target
@@ -1159,12 +1353,28 @@ impl TermGateApp {
                     }
                 }
                 Event::ShutdownDone => {}
+                Event::MonitorSample { host_id, result } => {
+                    if self.monitor_host != Some(host_id) {
+                        continue;
+                    }
+                    let entry = self.state.monitor.entry(host_id).or_default();
+                    match result {
+                        Ok(sample) => {
+                            entry.sample = Some(sample);
+                            entry.error = None;
+                        }
+                        Err(error) => {
+                            entry.error = Some(crate::i18n::backend_error(lang, &error));
+                        }
+                    }
+                }
                 Event::UpdateChecked { request_id, result } => {
-                    let Some(manual) = (match &self.update {
+                    let Some((manual, from_dialog)) = (match &self.update {
                         UpdateUiState::Checking {
                             request_id: current,
                             manual,
-                        } if *current == request_id => Some(*manual),
+                            from_dialog,
+                        } if *current == request_id => Some((*manual, *from_dialog)),
                         _ => None,
                     }) else {
                         continue;
@@ -1175,6 +1385,9 @@ impl TermGateApp {
                             self.state.cached_update_release = Some(release.clone());
                             let _ = self.state.save();
                             self.update = UpdateUiState::Available(release);
+                            if manual {
+                                self.update_dialog_open = true;
+                            }
                             let message = if lang.is_zh() {
                                 format!("发现新版本 v{version}")
                             } else {
@@ -1186,6 +1399,9 @@ impl TermGateApp {
                         Ok(UpdateCheckOutcome::UpToDate { current, latest }) => {
                             self.state.cached_update_release = None;
                             let _ = self.state.save();
+                            if manual && !from_dialog {
+                                self.update_dialog_open = false;
+                            }
                             if manual {
                                 let message = if lang.is_zh() {
                                     format!("已是最新版本（TermGate {current}）")
@@ -1207,6 +1423,9 @@ impl TermGateApp {
                                     format!("Update check failed: {message}")
                                 },
                             );
+                            if manual && !from_dialog {
+                                self.update_dialog_open = false;
+                            }
                             if manual {
                                 self.notify(ctx, message.clone());
                             }
@@ -1908,10 +2127,28 @@ impl TermGateApp {
             SftpAction::Cancel(transfer_id) => {
                 self.core.send(Command::SftpCancel { transfer_id });
             }
+            SftpAction::Preview { path, name } => {
+                let Some(host) = self.sftp_host(ctx) else {
+                    return;
+                };
+                if !self.state.sftp_is_connected(host.id) {
+                    return;
+                }
+                let host_id = host.id;
+                let request_id = self.state.open_sftp_preview(host_id, path.clone(), name);
+                self.core.send(Command::SftpReadText {
+                    request_id,
+                    host,
+                    path,
+                });
+            }
         }
     }
 
     fn apply_panel_action(&mut self, action: views::panel::Action, ctx: &egui::Context) {
+        if let Some(host_id) = action.retry_monitor {
+            self.retry_monitor(host_id);
+        }
         if let Some(id) = action.start
             && let Some(tunnel) = self
                 .state
@@ -2097,13 +2334,13 @@ impl TermGateApp {
                         }
                         let transfers_open = self.state.transfer_list_open;
                         let transfers_text =
-                            RichText::new(lang.text("传输列表", "Transfers")).size(scaled(11.5));
+                            RichText::new(lang.text("传输", "Transfers")).size(scaled(11.5));
                         let mut transfers_button = egui::Button::new(transfers_text);
                         if transfers_open {
                             transfers_button = transfers_button.fill(ui_accent_soft());
                         }
                         if ui
-                            .add_sized([scaled(84.0), scaled(30.0)], transfers_button)
+                            .add_sized([scaled(64.0), scaled(30.0)], transfers_button)
                             .on_hover_text(
                                 lang.text("查看上传与下载记录", "View upload and download history"),
                             )
@@ -2113,10 +2350,9 @@ impl TermGateApp {
                         }
                         if ui
                             .add_sized(
-                                [scaled(84.0), scaled(30.0)],
+                                [scaled(64.0), scaled(30.0)],
                                 egui::Button::new(
-                                    RichText::new(lang.text("分组管理", "Groups"))
-                                        .size(scaled(11.5)),
+                                    RichText::new(lang.text("分组", "Groups")).size(scaled(11.5)),
                                 ),
                             )
                             .clicked()
@@ -2716,7 +2952,13 @@ impl TermGateApp {
             .show(ui, |ui| views::panel::all_logs(ui, &mut self.state));
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context) {
+    fn dialogs(
+        &mut self,
+        ctx: &egui::Context,
+        settings_was_open: bool,
+        groups_was_open: bool,
+        preview_was_open: bool,
+    ) {
         let lang = self.state.settings.language;
         let action = self
             .host_form
@@ -2783,7 +3025,7 @@ impl TermGateApp {
 
         self.delete_confirmation(ctx);
         self.close_tab_confirmation(ctx);
-        self.group_manager_dialog(ctx);
+        self.group_manager_dialog(ctx, groups_was_open);
 
         if self.settings_open {
             if self.settings_draft.is_none() {
@@ -2794,19 +3036,19 @@ impl TermGateApp {
                     .settings_draft
                     .as_mut()
                     .expect("settings draft initialized above");
-                views::settings::show(ctx, &mut self.settings_open, draft, lang)
+                views::settings::show(ctx, &mut self.settings_open, draft, lang, settings_was_open)
             };
             match action {
                 views::settings::Action::Apply => {
                     if let Some(draft) = self.settings_draft.take() {
-                        let font_size = draft.font_size;
-                        let theme = draft.theme;
-                        self.state.settings = draft;
-                        crate::theme::apply_font_size(ctx, font_size);
-                        crate::theme::apply_theme(ctx, theme);
-                        let _ = self.state.save();
+                        self.apply_settings_draft(ctx, draft);
                     }
                     self.settings_open = false;
+                }
+                views::settings::Action::ApplyOnly => {
+                    if let Some(draft) = self.settings_draft.as_ref().cloned() {
+                        self.apply_settings_draft(ctx, draft);
+                    }
                 }
                 views::settings::Action::Cancel => {
                     self.settings_draft = None;
@@ -2824,6 +3066,7 @@ impl TermGateApp {
         }
 
         self.update_dialog(ctx);
+        views::sftp_preview::show(ctx, &mut self.state, preview_was_open);
 
         if let Some(toast) = &self.toast {
             let now = self.now();
@@ -2857,6 +3100,10 @@ impl TermGateApp {
             return;
         }
         let lang = self.state.settings.language;
+        if matches!(self.update, UpdateUiState::Checking { manual: true, .. }) {
+            self.update_check_progress_modal(ctx, lang);
+            return;
+        }
         let mut open = true;
         let mut action: Option<UpdateDialogAction> = None;
         egui::Window::new(lang.text("软件更新", "Software update"))
@@ -2975,8 +3222,23 @@ impl TermGateApp {
                                 );
                             }
                         }
-                        if !release.notes.trim().is_empty() {
-                            ui.add_space(6.0);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(lang.text("升级内容：", "What's new:"))
+                                .size(scaled(11.0))
+                                .color(ui_text()),
+                        );
+                        ui.add_space(2.0);
+                        if release.notes.trim().is_empty() {
+                            ui.label(
+                                RichText::new(lang.text(
+                                    "暂无升级说明",
+                                    "No release notes",
+                                ))
+                                .size(scaled(10.0))
+                                .color(ui_faint()),
+                            );
+                        } else {
                             egui::ScrollArea::vertical()
                                 .max_height(scaled(150.0))
                                 .show(ui, |ui| {
@@ -2990,20 +3252,37 @@ impl TermGateApp {
                         ui.add_space(8.0);
                         let can_download =
                             release.asset.is_some() && release.checksums_url.is_some();
-                        if ui
-                            .add_enabled(
-                                can_download,
-                                egui::Button::new(
-                                    RichText::new(lang.text("下载更新", "Download update"))
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    can_download,
+                                    egui::Button::new(
+                                        RichText::new(lang.text(
+                                            "立即升级",
+                                            "Upgrade now",
+                                        ))
                                         .size(scaled(11.5))
                                         .color(ui_text()),
+                                    )
+                                    .fill(ui_accent_soft()),
                                 )
-                                .fill(ui_accent_soft()),
-                            )
-                            .clicked()
-                        {
-                            action = Some(UpdateDialogAction::Download);
-                        }
+                                .clicked()
+                            {
+                                action = Some(UpdateDialogAction::Download);
+                            }
+                            if ui
+                                .add_sized(
+                                    [scaled(80.0), scaled(28.0)],
+                                    egui::Button::new(
+                                        RichText::new(lang.text("稍后", "Later"))
+                                            .size(scaled(11.0)),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                action = Some(UpdateDialogAction::Dismiss);
+                            }
+                        });
                     }
                     UpdateUiState::UpToDate { current, latest } => {
                         ui.label(
@@ -3184,6 +3463,9 @@ impl TermGateApp {
                 }
                 _ => {}
             },
+            Some(UpdateDialogAction::Dismiss) => {
+                self.update_dialog_open = false;
+            }
             Some(UpdateDialogAction::CancelDownload) => {
                 if let UpdateUiState::Downloading { request_id, .. } = self.update {
                     self.core.send(Command::UpdateCancel { request_id });
@@ -3218,6 +3500,61 @@ impl TermGateApp {
                 }
             }
             None => {}
+        }
+    }
+
+    fn update_check_progress_modal(&mut self, ctx: &egui::Context, lang: crate::i18n::Language) {
+        let mut close_clicked = false;
+        let modal = egui::Modal::new(egui::Id::unique("update-check-progress-modal"))
+            .frame(
+                Frame::default()
+                    .fill(ui_panel_2())
+                    .stroke(Stroke::new(1.0, ui_border()))
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::symmetric(20, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(scaled(300.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(lang.text("检查更新", "Checking for updates"))
+                            .size(scaled(13.0))
+                            .color(ui_text()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new("✕").size(scaled(12.0)).color(ui_muted()))
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(lang.text("正在检查更新…", "Checking for updates…"))
+                            .size(scaled(11.5))
+                            .color(ui_muted()),
+                    );
+                });
+                ui.add_space(12.0);
+                if ui
+                    .add_sized(
+                        [scaled(84.0), scaled(28.0)],
+                        egui::Button::new(
+                            RichText::new(lang.text("取消", "Cancel")).size(scaled(11.0)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    close_clicked = true;
+                }
+            });
+        if close_clicked || modal.should_close() {
+            self.cancel_update_check();
+            self.notify(ctx, lang.text("已取消检查更新", "Update check cancelled"));
         }
     }
 }
@@ -3400,6 +3737,8 @@ impl eframe::App for TermGateApp {
             self.exiting = true;
         }
         if self.tray.take_show_request() {
+            self.hidden_to_tray = false;
+            self.set_background(false);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -3414,10 +3753,15 @@ impl eframe::App for TermGateApp {
             return;
         }
         if self.tray.supported() && ctx.input(|input| input.viewport().close_requested()) {
+            self.hidden_to_tray = true;
+            self.set_background(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             return;
         }
+        let minimized = ctx
+            .input(|input| input.viewport().minimized.unwrap_or(false));
+        self.set_background(self.hidden_to_tray || minimized);
 
         self.handle_events(ctx);
         self.process_reconnects(ctx);
@@ -3427,12 +3771,18 @@ impl eframe::App for TermGateApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let transfer_list_was_open = self.state.transfer_list_open;
+        let settings_was_open = self.settings_open;
+        let groups_was_open = self.group_manager.open;
+        let preview_was_open = self.state.sftp_preview.is_some();
+        let update_modal_active = self.update_check_modal_active();
 
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::N)) {
-            self.host_form = Some(views::host_form::HostForm::new(self.state.groups.clone()));
-        }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::G)) {
-            self.group_manager.open = true;
+        if !update_modal_active {
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::N)) {
+                self.host_form = Some(views::host_form::HostForm::new(self.state.groups.clone()));
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::G)) {
+                self.group_manager.open = true;
+            }
         }
 
         self.top_bar(ui);
@@ -3442,7 +3792,8 @@ impl eframe::App for TermGateApp {
         self.right_panel(ui, &ctx);
         self.central(ui);
         self.transfer_sidebar(&ctx, transfer_list_was_open);
-        self.dialogs(&ctx);
+        self.dialogs(&ctx, settings_was_open, groups_was_open, preview_was_open);
+        self.sync_monitor_target();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
