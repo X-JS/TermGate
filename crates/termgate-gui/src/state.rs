@@ -173,6 +173,26 @@ pub enum SftpDialog {
     Delete { path: String, is_dir: bool },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SftpPreviewState {
+    Loading,
+    Ready {
+        content: String,
+        truncated: bool,
+        size: u64,
+    },
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct SftpPreview {
+    pub host_id: HostId,
+    pub path: String,
+    pub name: String,
+    pub request_id: u64,
+    pub state: SftpPreviewState,
+}
+
 #[derive(Clone, Debug)]
 pub struct SftpHostState {
     pub connection: SftpConnectionState,
@@ -349,6 +369,7 @@ pub struct AppState {
     pub sftp_expanded: HashSet<(HostId, String)>,
     pub sftp_op_targets: HashMap<u64, SftpOpTarget>,
     pub sftp_upload_targets: HashMap<u64, (HostId, String)>,
+    pub sftp_preview: Option<SftpPreview>,
     pub sftp_transfers: Vec<SftpTransfer>,
     pub sftp_transfer_seq: u64,
     pub transfer_list_open: bool,
@@ -728,6 +749,7 @@ impl AppState {
             sftp_expanded: HashSet::new(),
             sftp_op_targets: HashMap::new(),
             sftp_upload_targets: HashMap::new(),
+            sftp_preview: None,
             sftp_transfers: Vec::new(),
             sftp_transfer_seq: 0,
             transfer_list_open: false,
@@ -1067,6 +1089,30 @@ impl AppState {
             .retain(|_, target| target.host_id != host_id);
         self.sftp_upload_targets
             .retain(|_, (host, _)| *host != host_id);
+        if self
+            .sftp_preview
+            .as_ref()
+            .is_some_and(|preview| preview.host_id == host_id)
+        {
+            self.sftp_preview = None;
+        }
+    }
+
+    /// Open a loading text preview for `path` and return its request id.
+    pub fn open_sftp_preview(&mut self, host_id: HostId, path: String, name: String) -> u64 {
+        let request_id = self.next_sftp_request();
+        self.sftp_preview = Some(SftpPreview {
+            host_id,
+            path,
+            name,
+            request_id,
+            state: SftpPreviewState::Loading,
+        });
+        request_id
+    }
+
+    pub fn close_sftp_preview(&mut self) {
+        self.sftp_preview = None;
     }
 
     pub fn sftp_prune_expired_expanded(&mut self, host_id: HostId, now: f64) {

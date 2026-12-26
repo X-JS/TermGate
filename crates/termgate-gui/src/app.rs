@@ -13,8 +13,8 @@ use crate::i18n::host_status_label;
 use crate::mock::LogLevel;
 use crate::state::{
     AppState, HostMonitorState, RightTab, SftpConnectionState, SftpDirCache, SftpDirState,
-    SftpOpTarget, SftpRequestKind, SftpRequestRoute, TransferKind, TransferStatus, UiSettings,
-    status_color,
+    SftpOpTarget, SftpPreviewState, SftpRequestKind, SftpRequestRoute, TransferKind,
+    TransferStatus, UiSettings, status_color,
 };
 use crate::theme::*;
 use crate::views;
@@ -1153,6 +1153,46 @@ impl TermGateApp {
                         }
                     }
                 }
+                Event::SftpText {
+                    request_id,
+                    host_id,
+                    path,
+                    result,
+                } => {
+                    let matches = self.state.sftp_preview.as_ref().is_some_and(|preview| {
+                        preview.request_id == request_id
+                            && preview.host_id == host_id
+                            && preview.path == path
+                    });
+                    if !matches {
+                        continue;
+                    }
+                    let next_state = match result {
+                        Ok(preview) => SftpPreviewState::Ready {
+                            content: preview.content,
+                            truncated: preview.truncated,
+                            size: preview.size,
+                        },
+                        Err(error) => {
+                            let error = crate::i18n::backend_error(lang, &error);
+                            self.state.log_host(
+                                host_id,
+                                LogLevel::Error,
+                                if lang.is_zh() {
+                                    format!("读取文件失败 {path}：{error}")
+                                } else {
+                                    format!("Failed to read file {path}: {error}")
+                                },
+                            );
+                            SftpPreviewState::Error(error)
+                        }
+                    };
+                    if let Some(preview) = self.state.sftp_preview.as_mut()
+                        && preview.request_id == request_id
+                    {
+                        preview.state = next_state;
+                    }
+                }
                 Event::SftpOpDone { request_id, error } => {
                     let target = self.state.sftp_op_targets.remove(&request_id);
                     let host_id = target
@@ -2087,6 +2127,21 @@ impl TermGateApp {
             SftpAction::Cancel(transfer_id) => {
                 self.core.send(Command::SftpCancel { transfer_id });
             }
+            SftpAction::Preview { path, name } => {
+                let Some(host) = self.sftp_host(ctx) else {
+                    return;
+                };
+                if !self.state.sftp_is_connected(host.id) {
+                    return;
+                }
+                let host_id = host.id;
+                let request_id = self.state.open_sftp_preview(host_id, path.clone(), name);
+                self.core.send(Command::SftpReadText {
+                    request_id,
+                    host,
+                    path,
+                });
+            }
         }
     }
 
@@ -2897,7 +2952,13 @@ impl TermGateApp {
             .show(ui, |ui| views::panel::all_logs(ui, &mut self.state));
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context, settings_was_open: bool, groups_was_open: bool) {
+    fn dialogs(
+        &mut self,
+        ctx: &egui::Context,
+        settings_was_open: bool,
+        groups_was_open: bool,
+        preview_was_open: bool,
+    ) {
         let lang = self.state.settings.language;
         let action = self
             .host_form
@@ -3005,6 +3066,7 @@ impl TermGateApp {
         }
 
         self.update_dialog(ctx);
+        views::sftp_preview::show(ctx, &mut self.state, preview_was_open);
 
         if let Some(toast) = &self.toast {
             let now = self.now();
@@ -3711,6 +3773,7 @@ impl eframe::App for TermGateApp {
         let transfer_list_was_open = self.state.transfer_list_open;
         let settings_was_open = self.settings_open;
         let groups_was_open = self.group_manager.open;
+        let preview_was_open = self.state.sftp_preview.is_some();
         let update_modal_active = self.update_check_modal_active();
 
         if !update_modal_active {
@@ -3729,7 +3792,7 @@ impl eframe::App for TermGateApp {
         self.right_panel(ui, &ctx);
         self.central(ui);
         self.transfer_sidebar(&ctx, transfer_list_was_open);
-        self.dialogs(&ctx, settings_was_open, groups_was_open);
+        self.dialogs(&ctx, settings_was_open, groups_was_open, preview_was_open);
         self.sync_monitor_target();
     }
 

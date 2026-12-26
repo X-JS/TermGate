@@ -27,6 +27,7 @@ pub enum SftpAction {
     Forward,
     Navigate(String),
     ToggleExpand { path: String },
+    Preview { path: String, name: String },
     Upload { local: PathBuf, remote: String },
     Download { remote: String, local: PathBuf },
     Mkdir(String),
@@ -682,8 +683,15 @@ fn sftp(ui: &mut egui::Ui, state: &mut AppState, host: Option<&Host>, action: &m
                             if row_response.response.container_secondary_clicked() {
                                 selected = Some(entry.path.clone());
                             }
-                            if response.double_clicked() && entry.is_dir {
-                                action.sftp = Some(SftpAction::Navigate(entry.path.clone()));
+                            if response.double_clicked() {
+                                if entry.is_dir {
+                                    action.sftp = Some(SftpAction::Navigate(entry.path.clone()));
+                                } else {
+                                    action.sftp = Some(SftpAction::Preview {
+                                        path: entry.path.clone(),
+                                        name: entry.name.clone(),
+                                    });
+                                }
                             }
                             response.on_hover_text(format!("{}  ·  {}", entry.mode, entry.name));
                             row_response.response.container_context_menu(|ui| {
@@ -1995,7 +2003,7 @@ fn empty(ui: &mut egui::Ui, text: &str) {
     });
 }
 
-fn human_size(bytes: u64) -> String {
+pub(crate) fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;

@@ -122,6 +122,7 @@ pub fn backend_error(lang: Language, message: &str) -> String {
         ("SSH 协议错误: ", "SSH protocol error: "),
         ("SFTP 错误: ", "SFTP error: "),
         ("读取文件错误: ", "File read error: "),
+        ("文件不是文本，无法预览", "File is not text and cannot be previewed"),
         ("远程路径必须是绝对路径", "Remote path must be absolute"),
         ("操作已取消", "Operation cancelled"),
         ("本地端口无效", "Invalid local port"),

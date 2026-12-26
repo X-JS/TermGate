@@ -8,8 +8,8 @@ use termgate_core::update::{UpdateAsset, UpdateRelease};
 use termgate_gui::i18n::{Language, UNGROUPED};
 use termgate_gui::mock::LogLevel;
 use termgate_gui::state::{
-    AppState, SFTP_CACHE_TTL, SftpConnectionState, SftpDirCache, SftpDirState, SftpRequestKind,
-    SftpRequestRoute, TransferKind, path_within, sftp_parent_path,
+    AppState, SFTP_CACHE_TTL, SftpConnectionState, SftpDirCache, SftpDirState, SftpPreviewState,
+    SftpRequestKind, SftpRequestRoute, TransferKind, path_within, sftp_parent_path,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -653,4 +653,26 @@ fn sftp_disconnect_clears_host_state_and_cache_only_for_that_host() {
     assert!(state.sftp_expanded.iter().all(|(host, _)| *host != 1));
     assert!(state.sftp_is_connected(2));
     assert!(state.sftp_cache.contains_key(&(2, "/data".to_owned())));
+}
+
+#[test]
+fn sftp_preview_tracks_request_and_clears_on_host_disconnect() {
+    let mut state = AppState::demo();
+    let request_id = state.open_sftp_preview(1, "/a/file.txt".into(), "file.txt".into());
+    let preview = state.sftp_preview.as_ref().unwrap();
+    assert_eq!(preview.host_id, 1);
+    assert_eq!(preview.request_id, request_id);
+    assert_eq!(preview.path, "/a/file.txt");
+    assert_eq!(preview.name, "file.txt");
+    assert_eq!(preview.state, SftpPreviewState::Loading);
+
+    state.sftp_disconnect_host(2);
+    assert!(state.sftp_preview.is_some());
+    state.sftp_disconnect_host(1);
+    assert!(state.sftp_preview.is_none());
+
+    let next_id = state.open_sftp_preview(1, "/b.txt".into(), "b.txt".into());
+    assert!(next_id > request_id);
+    state.close_sftp_preview();
+    assert!(state.sftp_preview.is_none());
 }

@@ -8,6 +8,8 @@ pub mod hosts;
 pub mod panel;
 pub mod password;
 pub mod settings;
+pub mod sftp_preview;
+pub(crate) mod syntax;
 pub mod terminal;
 
 /// Right-aligned popup sidebar matching the transfer list style.

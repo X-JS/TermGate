@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::model::{Host, HostId, Tunnel, TunnelStatus};
 use crate::monitor::{self, CpuTicks, MonitorSample, ProbeSnapshot};
-use crate::sftp::{self, RemoteEntry, SftpError, TransferSummary};
+use crate::sftp::{self, RemoteEntry, SftpError, TextPreview, TransferSummary};
 use crate::ssh::{self, PtyEvent, PtyHandle, SshConnection, SshError};
 use crate::tunnel::{self, RunningTunnel};
 use crate::update::{self, UpdateCheckOutcome, UpdateRelease};
@@ -74,6 +74,11 @@ pub enum Command {
         host: Host,
         old: String,
         new: String,
+    },
+    SftpReadText {
+        request_id: u64,
+        host: Host,
+        path: String,
     },
     SftpUpload {
         transfer_id: u64,
@@ -152,6 +157,12 @@ pub enum Event {
     SftpOpDone {
         request_id: u64,
         error: Option<String>,
+    },
+    SftpText {
+        request_id: u64,
+        host_id: HostId,
+        path: String,
+        result: Result<TextPreview, String>,
     },
     SftpProgress {
         transfer_id: u64,
@@ -791,6 +802,42 @@ async fn dispatch(
                     sink.send(Event::SftpOpDone {
                         request_id,
                         error: result.err().map(|error| error.to_string()),
+                    });
+                });
+            }
+            Command::SftpReadText {
+                request_id,
+                host,
+                path,
+            } => {
+                let sink = sink.clone();
+                let sessions = sftp_sessions.clone();
+                tokio::spawn(async move {
+                    let host_id = host.id;
+                    let result = match existing_sftp_session(host_id, &sessions).await {
+                        Ok(entry) => {
+                            let result =
+                                sftp::read_text(&entry.sftp, &path, sftp::PREVIEW_MAX_BYTES).await;
+                            if result.is_err() {
+                                cleanup_closed_session(host_id, &entry, &sessions, &sink).await;
+                            }
+                            result.map_err(|error| error.to_string())
+                        }
+                        Err(error) => {
+                            let text = error.to_string();
+                            sink.send(Event::SftpSession {
+                                host_id,
+                                connected: false,
+                                error: Some(text.clone()),
+                            });
+                            Err(text)
+                        }
+                    };
+                    sink.send(Event::SftpText {
+                        request_id,
+                        host_id,
+                        path,
+                        result,
                     });
                 });
             }
